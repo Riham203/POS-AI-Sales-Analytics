@@ -40,7 +40,7 @@ def _qr_for_payment(payment: Payment) -> dict | None:
         return None
     try:
         data = json.loads(row.raw_payload or "{}")
-        return data if isinstance(data, dict) else None
+        return data if isinstance(data, dict) and data.get("active", True) else None
     except (TypeError, json.JSONDecodeError):
         return None
 
@@ -73,8 +73,17 @@ def _display_state(order_id: int | None) -> dict:
             status = "closed"
         elif _qr_is_expired(qr.get("close_by")):
             status = "closed"
-        elif _qr_was_closed(payment, qr.get("qr_code_id")):
+        close_event = _qr_closed_event(payment, qr.get("qr_code_id"))
+        if close_event is not None:
             status = "closed"
+        if status == "closed" and order_id is None:
+            if close_event is not None:
+                if (datetime.now(timezone.utc) - _as_utc(close_event.created_at)).total_seconds() > 12:
+                    continue
+            elif _qr_is_old_expiry(qr.get("close_by")):
+                continue
+            elif (datetime.now(timezone.utc) - _as_utc(order.created_at)).total_seconds() > 12:
+                continue
         return {
             "status": status,
             "qr_image_url": qr.get("image_url"),
@@ -86,9 +95,9 @@ def _display_state(order_id: int | None) -> dict:
     return {"status": "idle", "qr_image_url": None, "qr_string": None, "order_code": None, "amount_paise": 0}
 
 
-def _qr_was_closed(payment: Payment, qr_id: str | None) -> bool:
+def _qr_closed_event(payment: Payment, qr_id: str | None) -> PaymentEvent | None:
     if not qr_id:
-        return False
+        return None
     rows = db.session.scalars(select(PaymentEvent).where(
         PaymentEvent.payment_id == payment.id,
         PaymentEvent.event_type.in_(("qr_code.closed", "qr_code.expired")),
@@ -98,15 +107,22 @@ def _qr_was_closed(payment: Payment, qr_id: str | None) -> bool:
             data = json.loads(row.raw_payload or "{}")
             entity = (((data.get("payload") or {}).get("qr_code") or {}).get("entity") or {})
             if entity.get("id") == qr_id:
-                return True
+                return row
         except (TypeError, json.JSONDecodeError):
             continue
-    return False
+    return None
 
 
 def _qr_is_expired(close_by) -> bool:
     try:
         return bool(close_by) and int(close_by) <= int(datetime.now(timezone.utc).timestamp())
+    except (TypeError, ValueError):
+        return False
+
+
+def _qr_is_old_expiry(close_by) -> bool:
+    try:
+        return bool(close_by) and int(close_by) < int(datetime.now(timezone.utc).timestamp()) - 12
     except (TypeError, ValueError):
         return False
 

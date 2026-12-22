@@ -31,8 +31,12 @@ def create_order(*, cashier, items: list, payment_method: str, source: str, idem
     if source not in (Order.SOURCE_ONLINE, Order.SOURCE_OFFLINE):
         raise OrderError("Unknown order source.")
     method = str(payment_method or "").strip().upper()
-    if method not in (Payment.METHOD_CASH, Payment.METHOD_UPI, Payment.METHOD_RAZORPAY, "SPLIT"):
-        raise OrderError("Choose cash, UPI, or Razorpay.")
+    if method == Payment.METHOD_RAZORPAY:
+        method = Payment.METHOD_UPI
+    if method not in (Payment.METHOD_CASH, Payment.METHOD_UPI, "SPLIT"):
+        raise OrderError("Choose cash, UPI, or Split (Cash + UPI).")
+    if source == Order.SOURCE_OFFLINE and method != Payment.METHOD_CASH:
+        raise OrderError("Offline orders support cash only. UPI requires an online Razorpay QR.")
     if method == "SPLIT" and source != Order.SOURCE_ONLINE:
         raise OrderError("Split payments must be completed online.")
     session = open_session_for(cashier)

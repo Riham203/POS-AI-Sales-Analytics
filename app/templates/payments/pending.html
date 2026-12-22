@@ -10,7 +10,7 @@
   </p>
   {% if order.payment_method == "SPLIT" %}<p>Cash collected: {{ format_inr(cash_paid_paise) }} · UPI balance: {{ format_inr(upi_due_paise) }}</p>{% endif %}
   {% if display_qr_url %}<p><a class="button-secondary" href="{{ display_qr_url }}" target="_blank" rel="noopener">Open customer QR display</a></p>{% endif %}
-  <p class="unpaid-banner">This order is unpaid. Offline UPI and Razorpay are never marked paid from the device.</p>
+  <p class="unpaid-banner">This order stays pending until Razorpay confirms the UPI payment.</p>
   <ul class="slip-lines">
     {% for line in order.items %}
       <li>{{ line.quantity }} × {{ line.name }} <span>{{ format_inr(line.price_paise * line.quantity) }}</span></li>
@@ -32,7 +32,7 @@
   {% elif has_customer_qr %}
     <p class="fine">The customer QR screen is ready and will update automatically after Razorpay confirms payment.</p>
   {% elif order.source != "OFFLINE" %}
-    <p class="fine">The gateway is not configured, so this UPI or Razorpay order stays unpaid.</p>
+    <p class="fine">A Razorpay UPI QR is unavailable for this order. Please retry or take cash.</p>
   {% else %}
     <p class="fine">An offline non-cash order stays unpaid. Take cash if the customer pays in notes.</p>
   {% endif %}

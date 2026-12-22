@@ -44,7 +44,7 @@
     const image = document.getElementById("qr-image");
     const qrString = document.getElementById("qr-string");
     const state = document.getElementById("state");
-    let ignoredPaidCode = "";
+    let ignoredTerminalCode = "";
     let clearTimer = null;
     function money(paise) { return "₹" + (Math.max(0, Number(paise) || 0) / 100).toFixed(2); }
     function showIdle() {
@@ -57,7 +57,7 @@
         const response = await fetch(endpoint, { cache: "no-store", credentials: "omit" });
         if (!response.ok) return;
         const data = await response.json();
-        if (data.status === "paid" && data.order_code === ignoredPaidCode) { showIdle(); return; }
+        if ((data.status === "paid" || data.status === "closed") && data.order_code === ignoredTerminalCode) { showIdle(); return; }
         if (data.status === "idle") { showIdle(); return; }
         heading.textContent = data.status === "paid" ? "Payment received" : data.status === "closed" ? "Payment closed" : "Scan to pay";
         hint.textContent = data.status === "paid" ? "Thank you. Your payment is confirmed." : data.status === "closed" ? "This payment is no longer active." : "Use any supported UPI app to complete your payment.";
@@ -72,7 +72,7 @@
         qrString.hidden = !(!data.qr_image_url && data.qr_string);
         qrString.textContent = data.qr_string || "";
         if ((data.status === "paid" || data.status === "closed") && !clearTimer) {
-          if (data.status === "paid") ignoredPaidCode = data.order_code || "";
+          ignoredTerminalCode = data.order_code || "";
           clearTimer = setTimeout(() => { showIdle(); clearTimer = null; }, 3500);
         }
       } catch (_error) { state.textContent = "Waiting for payment updates…"; }
