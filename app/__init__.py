@@ -46,6 +46,7 @@ def create_app(config_object: str = "config.Config") -> Flask:
     from app.routes.payments import bp as payments_bp
     from app.routes.receipts import bp as receipts_bp
     from app.routes.ai_analytics import bp as ai_bp
+    from app.routes.display import bp as display_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(cashier_bp, url_prefix="/pos")
@@ -53,6 +54,7 @@ def create_app(config_object: str = "config.Config") -> Flask:
     app.register_blueprint(payments_bp)
     app.register_blueprint(receipts_bp)
     app.register_blueprint(ai_bp, url_prefix="/admin")
+    app.register_blueprint(display_bp)
 
     @app.route("/")
     def index():

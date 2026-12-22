@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0A0A0C">
+  <title>Customer payment · Phoenix Broast</title>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; color: #F7F4EB; background: #0A0A0C; }
+    * { box-sizing: border-box; }
+    body { min-height: 100svh; margin: 0; padding: 1rem; display: grid; place-items: center; background: radial-gradient(ellipse at 50% 18%, rgba(212,175,55,.13), transparent 42%), #0A0A0C; }
+    main { width: min(100%, 440px); padding: clamp(1.5rem, 6vw, 2.5rem); text-align: center; background: #141418; border: 1px solid rgba(212,175,55,.35); border-radius: 1.4rem; box-shadow: 0 24px 80px #0009; }
+    .brand { color: #D4AF37; font-weight: 850; letter-spacing: .14em; font-size: .76rem; }
+    h1 { margin: 1rem 0 .25rem; font-size: clamp(1.55rem, 6vw, 2rem); }
+    .hint { margin: .4rem 0 1.25rem; color: #aaa69a; }
+    .amount { margin: 1rem 0; color: #D4AF37; font-size: clamp(2rem, 10vw, 3rem); font-weight: 850; font-variant-numeric: tabular-nums; }
+    .code { min-height: 1.5rem; color: #c7c2b4; font-size: .9rem; }
+    .qr-wrap { display: grid; place-items: center; min-height: 230px; margin: 1.25rem auto; padding: .8rem; background: #fff; border-radius: 1rem; }
+    .qr-wrap img { width: min(100%, 290px); max-height: 290px; object-fit: contain; }
+    .qr-string { max-width: 100%; overflow-wrap: anywhere; color: #38352d; font-size: .76rem; }
+    .state { min-height: 1.6rem; font-weight: 750; }
+    .state.paid { color: #4ade80; font-size: 1.35rem; }
+    .state.closed { color: #fbbf24; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main aria-live="polite">
+    <div class="brand">PHOENIX BROAST</div>
+    <h1 id="heading">Scan to pay</h1>
+    <p class="hint" id="hint">Use any supported UPI app to complete your payment.</p>
+    <div class="amount" id="amount" hidden></div>
+    <div class="code" id="code"></div>
+    <div class="qr-wrap" id="qr-wrap" hidden><img id="qr-image" alt="Razorpay UPI payment QR code"><div id="qr-string" class="qr-string" hidden></div></div>
+    <div class="state" id="state">Waiting for an order…</div>
+  </main>
+  <script>
+    const endpoint = {{ api_url|tojson }};
+    const heading = document.getElementById("heading");
+    const hint = document.getElementById("hint");
+    const amount = document.getElementById("amount");
+    const code = document.getElementById("code");
+    const wrap = document.getElementById("qr-wrap");
+    const image = document.getElementById("qr-image");
+    const qrString = document.getElementById("qr-string");
+    const state = document.getElementById("state");
+    let ignoredPaidCode = "";
+    let clearTimer = null;
+    function money(paise) { return "₹" + (Math.max(0, Number(paise) || 0) / 100).toFixed(2); }
+    function showIdle() {
+      heading.textContent = "Ready for payment"; hint.textContent = "Your cashier will display the next payment QR here.";
+      amount.hidden = true; code.textContent = ""; wrap.hidden = true; image.removeAttribute("src"); qrString.hidden = true;
+      state.className = "state"; state.textContent = "Waiting for an order…";
+    }
+    async function refresh() {
+      try {
+        const response = await fetch(endpoint, { cache: "no-store", credentials: "omit" });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (data.status === "paid" && data.order_code === ignoredPaidCode) { showIdle(); return; }
+        if (data.status === "idle") { showIdle(); return; }
+        heading.textContent = data.status === "paid" ? "Payment received" : data.status === "closed" ? "Payment closed" : "Scan to pay";
+        hint.textContent = data.status === "paid" ? "Thank you. Your payment is confirmed." : data.status === "closed" ? "This payment is no longer active." : "Use any supported UPI app to complete your payment.";
+        code.textContent = data.order_code ? "Order " + data.order_code : "";
+        amount.textContent = money(data.amount_paise); amount.hidden = data.status === "closed";
+        state.className = "state" + (data.status === "paid" ? " paid" : data.status === "closed" ? " closed" : "");
+        state.textContent = data.status === "paid" ? "PAID" : data.status === "closed" ? "Closed" : "Pending UPI payment";
+        const hasQr = data.status === "pending" && (data.qr_image_url || data.qr_string);
+        wrap.hidden = !hasQr;
+        image.hidden = !data.qr_image_url;
+        if (data.qr_image_url && image.src !== data.qr_image_url) image.src = data.qr_image_url;
+        qrString.hidden = !(!data.qr_image_url && data.qr_string);
+        qrString.textContent = data.qr_string || "";
+        if ((data.status === "paid" || data.status === "closed") && !clearTimer) {
+          if (data.status === "paid") ignoredPaidCode = data.order_code || "";
+          clearTimer = setTimeout(() => { showIdle(); clearTimer = null; }, 3500);
+        }
+      } catch (_error) { state.textContent = "Waiting for payment updates…"; }
+    }
+    refresh(); setInterval(refresh, 2500);
+  </script>
+</body>
+</html>

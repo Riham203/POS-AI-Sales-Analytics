@@ -249,6 +249,15 @@ button.status-toggle.is-active { background: #D4AF37 !important; border-color: #
 .location-actions .check { white-space: nowrap; }
 .locations-heading .button-primary { white-space: nowrap; }
 .location-card { padding: .85rem 1rem; }
+.orders-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.orders-heading > a { text-decoration: none; white-space: nowrap; }
+.orders-filter-panel { margin-bottom: 1rem; }
+.orders-filters { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)) auto; align-items: end; gap: .7rem; }
+.orders-filters label { color: var(--muted); font-size: .8rem; }
+.orders-filter-actions { display: flex; align-items: center; gap: .5rem; }
+.orders-filter-actions .button-secondary { display: inline-flex; align-items: center; text-decoration: none; white-space: nowrap; }
+@media (max-width: 1000px) { .orders-filters { grid-template-columns: repeat(2,minmax(0,1fr)); } .orders-filter-actions { grid-column: 1 / -1; flex-wrap: wrap; } }
+@media (max-width: 600px) { .orders-heading { align-items: flex-start; flex-direction: column; } .orders-filters { grid-template-columns: 1fr; } .orders-filter-actions { grid-column: auto; } }
 .location-place-column { display: grid; min-width: 0; gap: .35rem; }
 .location-label { font-size: .68rem; font-weight: 750; letter-spacing: .09em; }
 .location-current-name { color: var(--cream); font-size: .98rem; }

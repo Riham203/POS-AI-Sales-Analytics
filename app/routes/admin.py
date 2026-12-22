@@ -4,9 +4,10 @@ Money fields cross the boundary through rupees_to_paise and are stored as
 integers. Crispy Burger may stay unpriced (NULL paise) and inactive.
 """
 
-from flask import Blueprint, current_app, flash, redirect, render_template, request, url_for
+from decimal import Decimal
+from flask import Blueprint, current_app, flash, redirect, render_template, request, url_for, send_file
 from flask_login import current_user
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError
 from datetime import datetime, time, timedelta, timezone
 import json
@@ -289,8 +290,131 @@ def dashboard():
 @bp.route("/orders")
 @role_required(User.ROLE_ADMIN)
 def orders():
-    recent_orders = db.session.scalars(select(Order).order_by(Order.created_at.desc()).limit(50)).all()
-    return render_template("admin/orders.html", orders=recent_orders)
+    filters, statement, local_tz = _orders_filter(request.args)
+    recent_orders = db.session.scalars(statement.order_by(Order.created_at.desc()).limit(100)).all()
+    local_order_times = {}
+    for order in recent_orders:
+        created = order.created_at.replace(tzinfo=timezone.utc) if order.created_at.tzinfo is None else order.created_at
+        local_order_times[order.id] = created.astimezone(local_tz).strftime("%d %b %Y, %H:%M")
+    return render_template(
+        "admin/orders.html", orders=recent_orders, filters=filters,
+        filter_count=len([value for value in filters.values() if value]),
+        local_timezone=local_tz.key, local_order_times=local_order_times,
+    )
+
+
+def _orders_filter(args):
+    timezone_name = current_app.config.get("APP_TIMEZONE") or current_app.config.get("TIMEZONE") or "Asia/Kolkata"
+    try:
+        local_tz = ZoneInfo(timezone_name)
+    except Exception:
+        local_tz = ZoneInfo("Asia/Kolkata")
+    today = datetime.now(local_tz).date()
+    year_text = (args.get("year") or "").strip()
+    month_text = (args.get("month") or "").strip()
+    status = (args.get("status") or "").strip().upper()
+    method = (args.get("payment_method") or "").strip().upper()
+    year = int(year_text) if year_text.isdigit() and 2000 <= int(year_text) <= today.year + 1 else None
+    month = int(month_text) if month_text.isdigit() and 1 <= int(month_text) <= 12 else None
+    if month and not year:
+        year = today.year
+        year_text = str(year)
+    statuses = {Order.STATUS_PENDING, Order.STATUS_PAID, Order.STATUS_CANCELLED, Order.STATUS_REFUNDED}
+    methods = {Payment.METHOD_CASH, Payment.METHOD_UPI, Payment.METHOD_RAZORPAY, "SPLIT"}
+    if status not in statuses:
+        status = ""
+    if method not in methods:
+        method = ""
+    statement = select(Order)
+    if status:
+        statement = statement.where(Order.status == status)
+    if method:
+        statement = statement.where(Order.payment_method == method)
+    if year:
+        first = datetime(year, month or 1, 1, tzinfo=local_tz)
+        if month:
+            next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
+            after = datetime(next_year, next_month, 1, tzinfo=local_tz)
+        else:
+            after = datetime(year + 1, 1, 1, tzinfo=local_tz)
+        statement = statement.where(
+            Order.created_at >= first.astimezone(timezone.utc).replace(tzinfo=None),
+            Order.created_at < after.astimezone(timezone.utc).replace(tzinfo=None),
+        )
+    filters = {"year": str(year) if year else "", "month": str(month) if month else "", "status": status, "payment_method": method}
+    return filters, statement, local_tz
+
+
+@bp.route("/orders/export.xlsx")
+@role_required(User.ROLE_ADMIN)
+def orders_export():
+    filters, order_statement, local_tz = _orders_filter(request.args)
+    payment_totals = (
+        select(
+            Payment.order_id.label("order_id"),
+            func.sum(case((Payment.status == Payment.STATUS_PAID, case((Payment.method == Payment.METHOD_CASH, Payment.amount_paise), else_=0)), else_=0)).label("cash_paise"),
+            func.sum(case((Payment.status == Payment.STATUS_PAID, case((Payment.method.in_((Payment.METHOD_UPI, Payment.METHOD_RAZORPAY)), Payment.amount_paise), else_=0)), else_=0)).label("upi_paise"),
+            func.max(Payment.razorpay_payment_id).label("rp_payment_id"),
+            func.max(Payment.razorpay_order_id).label("rp_order_id"),
+        ).group_by(Payment.order_id).subquery()
+    )
+    export_statement = (
+        select(
+            Order.id, Order.order_number, Order.created_at, Order.status, Order.payment_method,
+            Order.total_paise, func.coalesce(payment_totals.c.cash_paise, 0),
+            func.coalesce(payment_totals.c.upi_paise, 0), payment_totals.c.rp_payment_id,
+            payment_totals.c.rp_order_id,
+        )
+        .outerjoin(payment_totals, payment_totals.c.order_id == Order.id)
+    )
+    criteria = (order_statement.whereclause,) if order_statement.whereclause is not None else ()
+    if criteria:
+        export_statement = export_statement.where(*criteria)
+    export_statement = export_statement.order_by(Order.created_at.asc(), Order.id.asc()).execution_options(stream_results=True, yield_per=500)
+    count_statement = select(func.count(Order.id))
+    if criteria:
+        count_statement = count_statement.where(*criteria)
+    order_count = int(db.session.scalar(count_statement) or 0)
+    cash_total = int(db.session.scalar(
+        select(func.coalesce(func.sum(Payment.amount_paise), 0))
+        .join(Order, Payment.order_id == Order.id)
+        .where(Payment.status == Payment.STATUS_PAID, Payment.method == Payment.METHOD_CASH,
+               *criteria)
+    ) or 0)
+    upi_total = int(db.session.scalar(
+        select(func.coalesce(func.sum(Payment.amount_paise), 0))
+        .join(Order, Payment.order_id == Order.id)
+        .where(Payment.status == Payment.STATUS_PAID, Payment.method.in_((Payment.METHOD_UPI, Payment.METHOD_RAZORPAY)),
+               *criteria)
+    ) or 0)
+
+    from app.services.xlsx_export import create_workbook
+
+    def transaction_rows():
+        yield ["Order Code", "Timestamp (IST)", "Status", "Payment Method", "Cash (₹)", "UPI (₹)", "Total (₹)", "Razorpay QR/Payment ID"]
+        result = db.session.execute(export_statement)
+        for row in result:
+            created = row[2]
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            local_stamp = created.astimezone(local_tz).strftime("%Y-%m-%d %H:%M:%S")
+            gateway_id = row[8] or row[9] or ""
+            yield [row[1], local_stamp, row[3], row[4] or "", Decimal(int(row[6] or 0)) / 100,
+                   Decimal(int(row[7] or 0)) / 100, Decimal(int(row[5] or 0)) / 100, gateway_id]
+
+    summary_rows = [
+        ["Metric", "Value"], ["Order count", order_count],
+        ["Cash total (₹)", Decimal(cash_total) / 100], ["UPI total (₹)", Decimal(upi_total) / 100],
+        ["Combined total (₹)", Decimal(cash_total + upi_total) / 100],
+        ["Filter: year", filters["year"] or "All"], ["Filter: month", filters["month"] or "All"],
+        ["Filter: status", filters["status"] or "All"], ["Filter: payment method", filters["payment_method"] or "All"],
+        ["Timezone", local_tz.key],
+    ]
+    output = create_workbook(transaction_rows(), summary_rows)
+    return send_file(
+        output, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        as_attachment=True, download_name="phoenix-broast-transactions.xlsx", max_age=0,
+    )
 
 
 @bp.route("/locations", methods=["GET", "POST"])

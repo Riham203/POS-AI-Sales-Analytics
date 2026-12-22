@@ -2,8 +2,21 @@
 {% block title %}Orders · Phoenix Broast{% endblock %}
 {% block content %}
 {% include "admin/_tabs.html" %}
-<div class="page-heading"><div><span class="eyebrow">Order history</span><h1>Orders</h1><p>Most recent 50 orders across all shifts.</p></div></div>
-<section class="panel"><div class="table-wrap"><table class="sheet"><thead><tr><th>Order</th><th>Time</th><th>Cashier</th><th>Payment</th><th>Status</th><th>Total</th><th></th></tr></thead><tbody>
-{% for order in orders %}<tr><td>{{ order.order_number }}</td><td>{{ order.created_at.strftime('%d %b, %H:%M') }}</td><td>{{ order.cashier.username if order.cashier else '—' }}</td><td>{{ order.payment_method or '—' }}</td><td><span class="badge {% if order.status == 'PAID' %}badge-paid{% else %}badge-unpaid{% endif %}">{{ order.status }}</span></td><td>{{ format_inr(order.total_paise) }}</td><td>{% if order.status == 'PAID' %}<a href="{{ url_for('receipts.customer', order_id=order.id) }}">Receipt</a>{% else %}<a href="{{ url_for('payments.pending', order_id=order.id) }}">View</a>{% endif %}</td></tr>
-{% else %}<tr><td colspan="7" class="muted">There are no orders yet.</td></tr>{% endfor %}</tbody></table></div></section>
+<div class="page-heading orders-heading">
+  <div><span class="eyebrow">Order history</span><h1>Orders</h1><p>Filter transactions by local calendar dates ({{ local_timezone }}).</p></div>
+  <a class="button-primary" href="{{ url_for('admin.orders_export', **filters) }}">Export Excel (.xlsx)</a>
+</div>
+<section class="panel orders-filter-panel">
+  <form method="get" action="{{ url_for('admin.orders') }}" class="orders-filters">
+    <label>Year<input type="number" name="year" min="2000" max="2100" placeholder="All years" value="{{ filters.year }}"></label>
+    <label>Month<select name="month"><option value="">All months</option>{% for n, name in [(1,'January'),(2,'February'),(3,'March'),(4,'April'),(5,'May'),(6,'June'),(7,'July'),(8,'August'),(9,'September'),(10,'October'),(11,'November'),(12,'December')] %}<option value="{{ n }}" {% if filters.month == n|string %}selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
+    <label>Status<select name="status"><option value="">All statuses</option>{% for value in ['PENDING','PAID','CANCELLED','REFUNDED'] %}<option value="{{ value }}" {% if filters.status == value %}selected{% endif %}>{{ value|title }}</option>{% endfor %}</select></label>
+    <label>Payment method<select name="payment_method"><option value="">All methods</option>{% for value in ['CASH','UPI','RAZORPAY','SPLIT'] %}<option value="{{ value }}" {% if filters.payment_method == value %}selected{% endif %}>{{ value|title }}</option>{% endfor %}</select></label>
+    <div class="orders-filter-actions"><button class="button-primary" type="submit">Apply filters</button><a class="button-secondary" href="{{ url_for('admin.orders') }}">All time / Clear</a></div>
+  </form>
+  <p class="fine">Showing up to 100 newest matching orders. Export includes all matching historical orders; split tender is reported once per Cash or UPI component.</p>
+</section>
+<section class="panel"><div class="table-wrap"><table class="sheet"><thead><tr><th>Order</th><th>Time ({{ local_timezone }})</th><th>Cashier</th><th>Payment</th><th>Status</th><th>Total</th><th></th></tr></thead><tbody>
+{% for order in orders %}<tr><td>{{ order.order_number }}</td><td>{{ local_order_times[order.id] }}</td><td>{{ order.cashier.username if order.cashier else '—' }}</td><td>{{ order.payment_method or '—' }}</td><td><span class="badge {% if order.status == 'PAID' %}badge-paid{% else %}badge-unpaid{% endif %}">{{ order.status }}</span></td><td>{{ format_inr(order.total_paise) }}</td><td>{% if order.status == 'PAID' %}<a href="{{ url_for('receipts.customer', order_id=order.id) }}">Receipt</a>{% else %}<a href="{{ url_for('payments.pending', order_id=order.id) }}">View</a>{% endif %}</td></tr>
+{% else %}<tr><td colspan="7" class="muted">There are no matching orders.</td></tr>{% endfor %}</tbody></table></div></section>
 {% endblock %}

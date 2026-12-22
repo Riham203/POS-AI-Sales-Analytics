@@ -11,6 +11,7 @@ from app.models.order import Order
 from app.models.payment import Payment
 from app.models.user import User
 from app.services.payment_service import PaymentError, handle_webhook, settle_as_cash, verify_checkout
+from app.routes.display import order_display_token
 from app.utils.decorators import role_required, wants_json
 
 bp = Blueprint("payments", __name__)
@@ -45,6 +46,11 @@ def pending(order_id: int):
         for payment in order.payments
         if payment.method == Payment.METHOD_UPI and payment.status == Payment.STATUS_PENDING
     )
+    has_customer_qr = any(
+        payment.method == Payment.METHOD_UPI and payment.status == Payment.STATUS_PENDING
+        and any(event.event_type == "upi_qr_created" for event in payment.events)
+        for payment in order.payments
+    )
     return render_template(
         "payments/pending.html",
         order=order,
@@ -52,6 +58,7 @@ def pending(order_id: int):
         cash_paid_paise=cash_paid_paise,
         upi_due_paise=upi_due_paise,
         razorpay_key=current_app_key(),
+        display_qr_url=url_for("display.qr_screen", token=order_display_token(order.id)) if has_customer_qr else None,
     )
 
 
@@ -104,6 +111,7 @@ def take_cash(order_id: int):
 
 
 @bp.route("/webhook/razorpay", methods=["POST"])
+@bp.route("/webhooks/razorpay", methods=["POST"])
 @csrf.exempt
 def razorpay_webhook():
     status, code = handle_webhook(request.get_data(cache=False) or b"", request.headers.get("X-Razorpay-Signature"))
