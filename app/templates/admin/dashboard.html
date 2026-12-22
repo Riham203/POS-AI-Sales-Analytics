@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}Admin Dashboard · Phoenix Broast{% endblock %}
+{% block content %}
+{% include "admin/_tabs.html" %}
+<div class="page-heading"><div><span class="eyebrow">Executive overview · {{ today_label }}</span><h1>Daily performance</h1><p>Sales and operations at a glance.</p></div><a class="button-primary dashboard-orders-link" href="{{ url_for('admin.orders') }}">View all orders</a></div>
+
+<section class="stat-grid" aria-label="Today's sales KPIs">
+  <article class="stat-card"><span class="eyebrow">Today's sales</span><p class="stat-value">{{ format_inr(sales_paise) }}</p><p class="stat-note">Paid revenue today</p></article>
+  <article class="stat-card"><span class="eyebrow">Total orders</span><p class="stat-value">{{ total_orders }}</p><p class="stat-note">{{ pending }} currently pending</p></article>
+  <article class="stat-card"><span class="eyebrow">Cash</span><p class="stat-value">{{ format_inr(cash_paise) }}</p><p class="stat-note">Cash payments collected</p></article>
+  <article class="stat-card"><span class="eyebrow">UPI & gateway</span><p class="stat-value">{{ format_inr(upi_paise) }}</p><p class="stat-note">Verified payments only</p></article>
+</section>
+
+<section class="panel admin-panel dashboard-chart">
+  <div class="section-heading"><div><span class="eyebrow">Recent trading days</span><h2>Daily sales</h2></div><span class="muted">Paid revenue · ₹</span></div>
+  <div class="daily-sales-list">
+    {% for row in chart_rows %}<div class="daily-sales-row"><time>{{ row.day.strftime('%a, %d %b') }}</time><div class="daily-bar-track"><span style="width: {{ row.bar_percent }}%"></span></div><strong>{{ format_inr(row.sales_paise) }}</strong></div>{% endfor %}
+  </div>
+</section>
+
+{% include "admin/_analytics_dashboard.html" %}
+
+<section class="panel admin-panel live-fleet-summary"><div class="section-heading"><div><span class="eyebrow">Live operations</span><h2>Vehicle status</h2></div><a href="{{ url_for('admin.vehicles') }}">Open live tracking →</a></div><div class="live-fleet-grid">
+{% for row in vehicle_cards %}<article class="live-fleet-card"><div class="vehicle-title"><strong>{{ row.vehicle.vehicle_number }}</strong><span class="badge {% if row.status == 'ACTIVE / LIVE' %}badge-paid{% elif row.status == 'STALE' %}badge-unpaid{% else %}badge{% endif %}">{{ row.status }}</span></div><span>{{ row.vehicle.name }}</span><small class="vehicle-stop-label">{{ row.location_label }}</small><small>{% if row.last_seen_cashier %}{{ row.last_seen_cashier.full_name or row.last_seen_cashier.username }} · {% endif %}{% if row.last_seen %}Last seen {{ row.last_seen.strftime('%d %b, %H:%M:%S') }}{% else %}No heartbeat received{% endif %}</small>{% if row.has_coordinates and row.map_url %}<iframe class="vehicle-map dashboard-vehicle-map" title="Map pin for {{ row.vehicle.vehicle_number }}" loading="lazy" src="{{ row.map_url }}&z=13&output=embed"></iframe><a href="{{ row.map_url }}" target="_blank" rel="noopener">Open in Google Maps ↗</a>{% else %}<small class="no-map-pin">No map pin yet</small>{% endif %}{% if not row.cashiers %}<small class="warning-text">No cashier assigned</small>{% endif %}</article>{% else %}<p class="muted">No vehicles registered.</p>{% endfor %}
+</div></section>
+
+<div class="admin-grid dashboard-data-grid">
+  <section class="panel admin-panel"><div class="section-heading"><div><span class="eyebrow">Today's paid orders</span><h2>Sales by vehicle</h2></div><a href="{{ url_for('admin.vehicles') }}">Manage vehicles →</a></div>
+    {% if sales_vehicles %}<div class="table-wrap"><table class="sheet"><thead><tr><th>Vehicle</th><th>Orders</th><th>Revenue</th><th>Share</th></tr></thead><tbody>{% for row in sales_vehicles %}<tr><td>{{ row.vehicle.vehicle_number }}<span class="table-subtitle">{{ row.vehicle.name }}</span></td><td>{{ row.order_count }}</td><td>{{ format_inr(row.revenue_paise) }}</td><td>{{ row.share_percent }}%</td></tr>{% endfor %}</tbody></table></div>{% else %}<p class="muted">Register a vehicle to start tracking sales by vehicle.</p>{% endif %}
+  </section>
+  <section class="panel admin-panel"><div class="section-heading"><div><span class="eyebrow">Last 30 days</span><h2>Best sellers</h2></div><a href="{{ url_for('admin.menu') }}">Manage menu →</a></div>
+    <div class="table-wrap"><table class="sheet"><thead><tr><th>Item or combo</th><th>Qty</th><th>Revenue</th></tr></thead><tbody>{% for item in best_sellers %}<tr><td>{{ item.name }}</td><td>{{ item.quantity }}</td><td>{{ format_inr(item.revenue_paise) }}</td></tr>{% else %}<tr><td colspan="3" class="muted">No paid sales in this period.</td></tr>{% endfor %}</tbody></table></div>
+  </section>
+</div>
+
+<div class="admin-grid dashboard-data-grid">
+  <section class="panel admin-panel"><div class="section-heading"><div><span class="eyebrow">Latest activity</span><h2>Recent orders</h2></div><a href="{{ url_for('admin.orders') }}">All orders →</a></div>
+    <div class="table-wrap"><table class="sheet"><thead><tr><th>Order</th><th>Time</th><th>Payment</th><th>Status</th><th>Total</th></tr></thead><tbody>{% for order in recent_orders %}<tr><td>{{ order.order_number }}</td><td>{{ order.created_at.strftime('%d %b · %H:%M') }}</td><td>{{ order.payment_method or '—' }}</td><td><span class="badge {% if order.status == 'PAID' %}badge-paid{% else %}badge-unpaid{% endif %}">{{ order.status }}</span></td><td>{{ format_inr(order.total_paise) }}</td></tr>{% else %}<tr><td colspan="5" class="muted">No orders yet.</td></tr>{% endfor %}</tbody></table></div>
+  </section>
+  <section class="panel admin-panel"><div class="section-heading"><div><span class="eyebrow">Shortcuts</span><h2>Admin pages</h2></div></div><div class="quick-link-grid"><a class="action-link" href="{{ url_for('admin.locations') }}">Locations</a><a class="action-link" href="{{ url_for('admin.shifts') }}">Shifts</a><a class="action-link" href="{{ url_for('admin.staff') }}">Staff</a><a class="action-link" href="{{ url_for('admin.vehicles') }}">Vehicles</a><a class="action-link" href="{{ url_for('admin.menu') }}">Menu & pricing</a><a class="action-link" href="{{ url_for('ai_analytics.analytics') }}">AI Analytics</a></div><p class="muted dashboard-note">{{ open_shifts }} open shifts · {{ offline_unpaid }} offline UPI/Razorpay orders still unpaid</p></section>
+</div>
+{% endblock %}

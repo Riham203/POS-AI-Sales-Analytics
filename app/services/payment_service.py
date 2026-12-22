@@ -1,0 +1,333 @@
+"""Payments.
+
+Cash can be settled immediately, including a cash sale captured offline.
+
+UPI and Razorpay stay PENDING until a Razorpay signature checks out and the
+gateway confirms a captured payment for the same integer-paise amount. An
+offline UPI/Razorpay order is never marked PAID, even if a later request asks
+for it. The only way an offline order becomes PAID is an explicit cash
+settlement (the method on the books is then CASH).
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from flask import current_app
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from app.extensions import db
+from app.models.order import Order
+from app.models.payment import Payment, PaymentEvent
+from app.services.audit import record_audit
+from app.services.receipt_service import ensure_jobs
+
+logger = logging.getLogger("phoenix_broast.payments")
+
+
+class PaymentError(Exception):
+    pass
+
+
+def _mark_paid(order: Order, payment: Payment) -> None:
+    """Single place that sets PAID. Refuses offline non-cash settlements."""
+    if order.source == Order.SOURCE_OFFLINE and payment.method != Payment.METHOD_CASH:
+        payment.status = Payment.STATUS_PENDING
+        order.status = Order.STATUS_PENDING
+        order.payment_method = payment.method
+        raise PaymentError("Offline UPI and Razorpay orders stay unpaid until a verified online payment.")
+    payment.status = Payment.STATUS_PAID
+    order.status = Order.STATUS_PAID
+    if order.payment_method != "SPLIT":
+        order.payment_method = payment.method
+    ensure_jobs(order)
+
+
+def open_payment(order: Order, method: str) -> Payment:
+    if method not in (Payment.METHOD_CASH, Payment.METHOD_UPI, Payment.METHOD_RAZORPAY):
+        raise PaymentError("Unknown payment method.")
+    payment = Payment(
+        order=order,
+        amount_paise=int(order.total_paise),
+        method=method,
+        status=Payment.STATUS_PENDING,
+    )
+    order.payment_method = method
+    db.session.add(payment)
+    if method == Payment.METHOD_CASH:
+        _mark_paid(order, payment)
+    else:
+        # Client-supplied status is ignored. Non-cash stays unpaid.
+        order.status = Order.STATUS_PENDING
+        if order.source == Order.SOURCE_ONLINE:
+            _try_create_gateway_order(payment)
+    return payment
+
+
+def open_split_payment(order: Order, *, cash_paise: int, upi_paise: int) -> tuple[Payment | None, Payment | None]:
+    """Persist a split tender as separate cash and UPI payment components."""
+    cash_paise, upi_paise = int(cash_paise), int(upi_paise)
+    if order.source == Order.SOURCE_OFFLINE:
+        raise PaymentError("Split payments must be completed online.")
+    if cash_paise < 0 or upi_paise < 0 or cash_paise + upi_paise != int(order.total_paise):
+        raise PaymentError("Cash and UPI portions must add up to the order total.")
+
+    order.payment_method = "SPLIT"
+    cash_payment = None
+    upi_payment = None
+    if cash_paise > 0 or upi_paise == 0:
+        cash_payment = Payment(
+            order=order,
+            amount_paise=cash_paise,
+            method=Payment.METHOD_CASH,
+            status=Payment.STATUS_PAID,
+        )
+        db.session.add(cash_payment)
+    if upi_paise > 0:
+        upi_payment = Payment(
+            order=order,
+            amount_paise=upi_paise,
+            method=Payment.METHOD_UPI,
+            status=Payment.STATUS_PENDING,
+        )
+        db.session.add(upi_payment)
+        order.status = Order.STATUS_PENDING
+        _try_create_gateway_order(upi_payment)
+    else:
+        # Cash covers the full bill (including the zero-total edge case).
+        _mark_paid(order, cash_payment)
+    return cash_payment, upi_payment
+
+
+def settle_as_cash(order: Order) -> Order:
+    """Record that a still-unpaid order was collected in cash."""
+    if order.status == Order.STATUS_PAID:
+        return order
+    if order.status not in (Order.STATUS_PENDING,):
+        raise PaymentError("This order can no longer be collected.")
+    if order.payment_method == "SPLIT":
+        cash_collected = sum(
+            int(payment.amount_paise or 0)
+            for payment in order.payments
+            if payment.method == Payment.METHOD_CASH and payment.status == Payment.STATUS_PAID
+        )
+        remaining = int(order.total_paise) - cash_collected
+        if remaining < 0:
+            raise PaymentError("Recorded cash exceeds the order total. Review the payment ledger.")
+        payment = db.session.scalar(
+            select(Payment)
+            .where(Payment.order_id == order.id, Payment.status == Payment.STATUS_PENDING)
+            .order_by(Payment.id.desc())
+        )
+        if payment is None:
+            payment = Payment(order=order, amount_paise=remaining, method=Payment.METHOD_CASH, status=Payment.STATUS_PENDING)
+            db.session.add(payment)
+        payment.method = Payment.METHOD_CASH
+        payment.amount_paise = remaining
+        # A late gateway webhook must not reinterpret this cashier-confirmed
+        # cash component as a second UPI collection.
+        payment.razorpay_order_id = None
+        payment.razorpay_payment_id = None
+        payment.razorpay_signature = None
+        _mark_paid(order, payment)
+        record_audit("payment_cash", entity="order", entity_id=order.id, detail=order.order_number)
+        db.session.commit()
+        return order
+    payment = db.session.scalar(
+        select(Payment)
+        .where(Payment.order_id == order.id, Payment.status == Payment.STATUS_PENDING)
+        .order_by(Payment.id.desc())
+    )
+    if payment is None:
+        payment = Payment(
+            order=order,
+            amount_paise=int(order.total_paise),
+            method=Payment.METHOD_CASH,
+            status=Payment.STATUS_PENDING,
+        )
+        db.session.add(payment)
+    payment.method = Payment.METHOD_CASH
+    payment.amount_paise = int(order.total_paise)
+    _mark_paid(order, payment)
+    record_audit("payment_cash", entity="order", entity_id=order.id, detail=order.order_number)
+    db.session.commit()
+    return order
+
+
+def verify_checkout(order: Order, *, razorpay_order_id: str, razorpay_payment_id: str, razorpay_signature: str) -> Order:
+    """Mark a gateway order paid only after signature and amount checks."""
+    if order.source == Order.SOURCE_OFFLINE:
+        raise PaymentError("Offline UPI and Razorpay orders cannot be marked paid.")
+    if order.status == Order.STATUS_PAID:
+        return order
+    secret = current_app.config.get("RAZORPAY_KEY_SECRET") or ""
+    if not secret:
+        raise PaymentError("Razorpay is not configured. This order is still unpaid.")
+    payment = _gateway_payment(order)
+    if not payment or payment.razorpay_order_id != razorpay_order_id:
+        raise PaymentError("This payment does not belong to the order. It is still unpaid.")
+    message = f"{razorpay_order_id}|{razorpay_payment_id}".encode()
+    expected = hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, razorpay_signature or ""):
+        raise PaymentError("The payment signature did not match. The order is still unpaid.")
+    remote = _fetch_gateway_payment(razorpay_payment_id)
+    if int(remote.get("amount") or -1) != int(payment.amount_paise):
+        raise PaymentError("The captured amount does not match the order. It is still unpaid.")
+    if remote.get("order_id") != razorpay_order_id or remote.get("currency") != "INR":
+        raise PaymentError("The gateway payment does not match this order. It is still unpaid.")
+    if remote.get("status") != "captured":
+        raise PaymentError("The payment is not captured yet. The order is still unpaid.")
+    payment.razorpay_payment_id = razorpay_payment_id
+    payment.razorpay_signature = razorpay_signature
+    _mark_paid(order, payment)
+    record_audit("payment_verified", entity="order", entity_id=order.id, detail=order.order_number)
+    db.session.commit()
+    return order
+
+
+def handle_webhook(raw: bytes, signature_header: str | None) -> tuple[str, int]:
+    """Idempotent Razorpay webhook. Invalid signatures never settle an order."""
+    secret = current_app.config.get("RAZORPAY_WEBHOOK_SECRET") or ""
+    if not secret or not signature_header:
+        return "rejected", 400
+    expected = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature_header):
+        logger.info("razorpay webhook signature rejected")
+        return "rejected", 400
+    try:
+        payload = json.loads(raw.decode() or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "rejected", 400
+    event_id = str(payload.get("id") or "").strip()
+    if not event_id:
+        return "rejected", 400
+    if db.session.scalar(select(PaymentEvent.id).where(PaymentEvent.gateway_event_id == event_id)):
+        return "duplicate", 200
+
+    event = PaymentEvent(
+        event_type=str(payload.get("event") or "unknown")[:64],
+        gateway_event_id=event_id[:128],
+        raw_payload=raw.decode(errors="replace")[:20000],
+        status="PROCESSED",
+    )
+    db.session.add(event)
+    try:
+        _apply_webhook_event(payload, event)
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return "duplicate", 200
+    except PaymentError:
+        event.status = "IGNORED"
+        db.session.commit()
+        return "ignored", 200
+    return "ok", 200
+
+
+def _apply_webhook_event(payload: dict, event: PaymentEvent) -> None:
+    kind = payload.get("event")
+    entity = (((payload.get("payload") or {}).get("payment") or {}).get("entity") or {})
+    rp_order_id = entity.get("order_id")
+    if not rp_order_id:
+        event.status = "IGNORED"
+        return
+    payment = db.session.scalar(select(Payment).where(Payment.razorpay_order_id == rp_order_id))
+    if payment is None:
+        event.status = "IGNORED"
+        return
+    event.payment = payment
+    order = payment.order
+    if order.source == Order.SOURCE_OFFLINE:
+        event.status = "IGNORED"
+        record_audit(
+            "payment_offline_ignored",
+            entity="order",
+            entity_id=order.id,
+            detail="Webhook did not mark an offline non-cash order paid.",
+        )
+        return
+    if kind == "payment.failed":
+        payment.status = Payment.STATUS_FAILED
+        event.status = "PROCESSED"
+        return
+    if kind != "payment.captured":
+        event.status = "IGNORED"
+        return
+    if int(entity.get("amount") or -1) != int(payment.amount_paise) or entity.get("currency") != "INR":
+        payment.status = Payment.STATUS_FAILED
+        event.status = "FAILED"
+        return
+    payment.razorpay_payment_id = str(entity.get("id") or "")[:80] or None
+    payment.gateway_event_id = event.gateway_event_id
+    _mark_paid(order, payment)
+    record_audit("payment_webhook", entity="order", entity_id=order.id, detail=order.order_number)
+
+
+def _gateway_payment(order: Order) -> Payment | None:
+    return db.session.scalar(
+        select(Payment)
+        .where(Payment.order_id == order.id, Payment.method.in_((Payment.METHOD_UPI, Payment.METHOD_RAZORPAY)))
+        .order_by(Payment.id.desc())
+    )
+
+
+def _try_create_gateway_order(payment: Payment) -> None:
+    if payment.order.source == Order.SOURCE_OFFLINE:
+        return
+    key_id = current_app.config.get("RAZORPAY_KEY_ID") or ""
+    key_secret = current_app.config.get("RAZORPAY_KEY_SECRET") or ""
+    if not key_id or not key_secret:
+        return
+    if int(payment.amount_paise) < 100:
+        return
+    body = json.dumps(
+        {
+            "amount": int(payment.amount_paise),
+            "currency": "INR",
+            "receipt": payment.order.order_number[:40],
+            "payment_capture": 1,
+        }
+    ).encode()
+    token = base64.b64encode(f"{key_id}:{key_secret}".encode()).decode()
+    request = urllib.request.Request(
+        "https://api.razorpay.com/v1/orders",
+        data=body,
+        headers={"Authorization": f"Basic {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            data = json.loads(response.read().decode())
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        logger.info("razorpay order create failed: %s", exc.__class__.__name__)
+        return
+    order_id = str(data.get("id") or "")
+    if order_id:
+        payment.razorpay_order_id = order_id[:80]
+
+
+def _fetch_gateway_payment(razorpay_payment_id: str) -> dict:
+    key_id = current_app.config.get("RAZORPAY_KEY_ID") or ""
+    key_secret = current_app.config.get("RAZORPAY_KEY_SECRET") or ""
+    if not key_id or not key_secret:
+        raise PaymentError("Razorpay is not configured. This order is still unpaid.")
+    token = base64.b64encode(f"{key_id}:{key_secret}".encode()).decode()
+    request = urllib.request.Request(
+        f"https://api.razorpay.com/v1/payments/{urllib.parse.quote(razorpay_payment_id, safe='')}",
+        headers={"Authorization": f"Basic {token}"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            data = json.loads(response.read().decode())
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        logger.info("razorpay payment fetch failed: %s", exc.__class__.__name__)
+        raise PaymentError("The gateway payment could not be confirmed. The order is still unpaid.") from exc
+    if not isinstance(data, dict):
+        raise PaymentError("The gateway payment could not be confirmed. The order is still unpaid.")
+    return data

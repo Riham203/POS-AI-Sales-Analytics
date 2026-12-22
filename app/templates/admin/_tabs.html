@@ -1,0 +1,10 @@
+<nav class="admin-tabs no-print" aria-label="Office sections">
+  <a href="{{ url_for('admin.dashboard') }}" {% if request.endpoint == 'admin.dashboard' %}class="active" aria-current="page"{% endif %}>Dashboard</a>
+  <a href="{{ url_for('admin.locations') }}" {% if request.endpoint == 'admin.locations' %}class="active" aria-current="page"{% endif %}>Locations</a>
+  <a href="{{ url_for('admin.shifts') }}" {% if request.endpoint == 'admin.shifts' %}class="active" aria-current="page"{% endif %}>Shifts</a>
+  <a href="{{ url_for('admin.staff') }}" {% if request.endpoint == 'admin.staff' %}class="active" aria-current="page"{% endif %}>Staff</a>
+  <a href="{{ url_for('admin.vehicles') }}" {% if request.endpoint == 'admin.vehicles' %}class="active" aria-current="page"{% endif %}>Vehicles</a>
+  <a href="{{ url_for('admin.menu') }}" {% if request.endpoint == 'admin.menu' %}class="active" aria-current="page"{% endif %}>Menu</a>
+  <a href="{{ url_for('admin.orders') }}" {% if request.endpoint == 'admin.orders' %}class="active" aria-current="page"{% endif %}>Orders</a>
+  <a href="{{ url_for('ai_analytics.analytics') }}" {% if request.endpoint == 'ai_analytics.analytics' %}class="active" aria-current="page"{% endif %}>AI Analytics</a>
+</nav>

@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Ask Phoenix · Phoenix Broast{% endblock %}
+{% block content %}
+{% include "admin/_tabs.html" %}
+<div class="page-heading"><div><span class="eyebrow">Read-only sales assistant</span><h1>Ask Phoenix</h1><p>Ask a question about verified sales, products, vehicles, or menu status.</p></div></div>
+
+<section class="panel analytics-chat-shell" aria-label="Phoenix analytics chat">
+  <div class="chat-thread" id="analytics-chat-thread" role="log" aria-live="polite" aria-relevant="additions text">
+    <article class="chat-message assistant-message"><span class="chat-speaker">Phoenix</span><p>Hi. I can answer from Phoenix Broast’s recorded orders and catalog. What would you like to know?</p></article>
+  </div>
+  <div class="chat-starters" aria-label="Starter questions">
+    <div><strong>Daily sales</strong><button type="button" data-prompt="Compare today vs yesterday">Today vs yesterday</button><button type="button" data-prompt="Compare this week vs last week">This week vs last week</button><button type="button" data-prompt="Cash vs UPI today">Cash vs UPI</button><button type="button" data-prompt="Peak sales hours and 7-day trend">Peak hours &amp; trend</button></div>
+    <div><strong>Menu &amp; combos</strong><button type="button" data-prompt="Top 5 products this week">Top 5 products</button><button type="button" data-prompt="Category sales this week">Category breakdown</button><button type="button" data-prompt="Combo vs standalone sales">Combos vs items</button><button type="button" data-prompt="Which active items didn't sell today?">Items with no sales</button><button type="button" data-prompt="Which menu items are declining?">Slow movers / declines</button></div>
+    <div><strong>Vehicles &amp; locations</strong><button type="button" data-prompt="Sales by vehicle this week">Sales by vehicle</button><button type="button" data-prompt="Sales by location this month">Sales by location</button><button type="button" data-prompt="Which vehicles are active now?">Active vehicles</button></div>
+    <div><strong>Menu hygiene</strong><button type="button" data-prompt="Inactive or unpriced items">Inactive / unpriced</button></div>
+  </div>
+  <form id="analytics-ask-form" class="analytics-chat-form" action="{{ url_for('ai_analytics.ask_analytics') }}" method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label class="sr-only" for="analytics-question">Message Phoenix</label>
+    <input id="analytics-question" name="question" maxlength="500" placeholder="Message Phoenix Analytics…" autocomplete="off" required>
+    <button type="submit" class="button-primary">Send</button>
+  </form>
+</section>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/admin_analytics.js') }}" defer></script>{% endblock %}

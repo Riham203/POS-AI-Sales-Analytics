@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Access denied · Phoenix Broast{% endblock %}
+{% block content %}
+<section class="auth-card">
+  <p class="eyebrow">403</p>
+  <h1>This desk is closed to your role</h1>
+  <p class="lede">Cashiers use the register. The office, catalog, and analytics stay with admins.</p>
+  <p><a class="gold button-link" href="{{ url_for('cashier.pos') }}">Back to POS</a></p>
+</section>
+{% endblock %}

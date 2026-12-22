@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Orders · Phoenix Broast{% endblock %}
+{% block content %}
+{% include "admin/_tabs.html" %}
+<div class="page-heading"><div><span class="eyebrow">Order history</span><h1>Orders</h1><p>Most recent 50 orders across all shifts.</p></div></div>
+<section class="panel"><div class="table-wrap"><table class="sheet"><thead><tr><th>Order</th><th>Time</th><th>Cashier</th><th>Payment</th><th>Status</th><th>Total</th><th></th></tr></thead><tbody>
+{% for order in orders %}<tr><td>{{ order.order_number }}</td><td>{{ order.created_at.strftime('%d %b, %H:%M') }}</td><td>{{ order.cashier.username if order.cashier else '—' }}</td><td>{{ order.payment_method or '—' }}</td><td><span class="badge {% if order.status == 'PAID' %}badge-paid{% else %}badge-unpaid{% endif %}">{{ order.status }}</span></td><td>{{ format_inr(order.total_paise) }}</td><td>{% if order.status == 'PAID' %}<a href="{{ url_for('receipts.customer', order_id=order.id) }}">Receipt</a>{% else %}<a href="{{ url_for('payments.pending', order_id=order.id) }}">View</a>{% endif %}</td></tr>
+{% else %}<tr><td colspan="7" class="muted">There are no orders yet.</td></tr>{% endfor %}</tbody></table></div></section>
+{% endblock %}

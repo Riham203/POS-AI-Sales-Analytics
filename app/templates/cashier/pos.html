@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}POS · Phoenix Broast{% endblock %}
+{% block content %}
+<div id="pos" class="pos-shell" data-order-url="{{ url_for('cashier.create_order_view') }}" data-sync-url="{{ url_for('cashier.sync_orders') }}" data-payment-url="/payments/">
+  <div class="pos-tools panel">
+    <label class="search-box"><span aria-hidden="true">⌕</span><input id="menu-search" type="search" placeholder="Search menu" aria-label="Search menu"></label>
+  </div>
+
+  {% if session %}
+  <div class="register-layout">
+    <section class="menu-area" aria-label="Menu">
+      <div class="category-tabs" id="category-tabs">
+        <button type="button" class="category-tab active" data-category="all">All Items</button>
+        {% for label in categories.keys() %}<button type="button" class="category-tab" data-category="{{ label|lower }}">{{ label }}</button>{% endfor %}
+        {% if combos %}<button type="button" class="category-tab" data-category="combos">Combos</button>{% endif %}
+      </div>
+      <div class="menu-grid" id="menu-grid">
+        {% for label, group in categories.items() %}{% for item in group %}
+        <article class="menu-card" data-category="{{ label|lower }}" data-search="{{ item.name|lower }}">
+          <div><span class="eyebrow">{{ label }}</span><h2>{{ item.name }}</h2><strong class="gold-price">{{ format_inr(item.price_paise) }}</strong></div>
+          <button type="button" class="add-item" aria-label="Add {{ item.name }}" data-kind="item" data-id="{{ item.id }}" data-name="{{ item.name }}" data-price-paise="{{ item.price_paise }}">+</button>
+        </article>
+        {% endfor %}{% endfor %}
+        {% for combo in combos %}
+        <article class="menu-card" data-category="combos" data-search="{{ combo.name|lower }}">
+          <div><span class="eyebrow">Combo</span><h2>{{ combo.name }}</h2><strong class="gold-price">{{ format_inr(combo.price_paise) }}</strong></div>
+          <button type="button" class="add-item" aria-label="Add {{ combo.name }}" data-kind="combo" data-id="{{ combo.id }}" data-name="{{ combo.name }}" data-price-paise="{{ combo.price_paise }}">+</button>
+        </article>
+        {% endfor %}
+      </div>
+      <p class="empty-menu" id="empty-menu" hidden>No matching items. Try another search.</p>
+    </section>
+
+    <aside class="order-panel panel" aria-label="Current order">
+      <div class="order-heading"><div><span class="eyebrow">Ready when you are</span><h1>Current Order</h1></div><button type="button" id="clear-cart" class="icon-button" aria-label="Clear order">Clear</button></div>
+      <ul id="cart-lines" class="cart-lines"><li class="empty-cart">Tap a menu card to add an item.</li></ul>
+      <div class="totals"><p><span>Subtotal</span><strong id="cart-subtotal">₹0.00</strong></p><p class="grand-total"><span>Total</span><strong id="cart-total">₹0.00</strong></p></div>
+      <label class="field-label">Customer name <span class="optional">Optional</span><input id="customer-name" maxlength="120" placeholder="Name for the receipt"></label>
+      <label class="field-label">Payment method<select id="payment-method"><option value="CASH">Cash</option><option value="SPLIT">Split (Cash + UPI)</option><option value="UPI">UPI</option><option value="RAZORPAY">Razorpay</option></select></label>
+      <section id="cash-calculator" class="cash-calculator">
+        <div class="cash-received-row"><label class="field-label">Cash received (₹)<input id="cash-received" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00"></label><button type="button" id="clear-cash" class="button-secondary cash-clear">Clear</button></div>
+        <div class="cash-quick" aria-label="Quick cash amounts">
+          <button type="button" data-cash="exact">Exact</button><button type="button" data-cash="100">₹100</button><button type="button" data-cash="200">₹200</button><button type="button" data-cash="500">₹500</button><button type="button" data-cash="1000">₹1000</button><button type="button" data-cash="2000">₹2000</button>
+        </div>
+        <p id="cash-status" class="cash-status due" aria-live="polite">Still Due: ₹0.00</p>
+        <div id="split-calculator" class="split-calculator" hidden><p id="upi-portion" class="upi-portion" aria-live="polite">UPI Due: ₹0.00</p><p id="split-warning" class="split-warning" role="alert" hidden>Cash exceeds the order total. Reduce the cash portion or use Cash to return change.</p></div>
+      </section>
+      <button type="button" id="complete-sale" class="button-primary complete-sale" disabled>Complete Cash Sale</button>
+      <p id="checkout-message" class="checkout-message" role="status" aria-live="polite"></p>
+    </aside>
+  </div>
+
+  <section class="panel shift-summary"><div><span class="eyebrow">Current shift</span><h2>{{ session.session_number }}</h2></div><div class="summary-value"><span>Expected cash drawer</span><strong>{{ format_inr(position.expected_paise) }}</strong></div></section>
+  {% else %}
+  <section class="panel shift-open"><span class="eyebrow">Start a shift</span><h1>Open your shift</h1><p class="muted">Choose a vehicle and start taking orders.</p>
+    <form id="start-shift" method="post" action="{{ url_for('cashier.start_shift') }}" class="start-shift-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label class="field-label">Vehicle<select name="vehicle_id" required><option value="">Choose a vehicle</option>{% for vehicle in vehicles %}<option value="{{ vehicle.id }}">{{ vehicle.vehicle_number }} · {{ vehicle.name }}</option>{% endfor %}</select></label>
+      <input type="hidden" name="opening_cash" value="0">
+      <button type="submit" class="button-primary">Start Shift</button>
+    </form>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/pos.js') }}" defer></script>{% if current_user.is_cashier and session %}<script src="{{ url_for('static', filename='js/live_tracking.js') }}" defer></script>{% endif %}{% endblock %}

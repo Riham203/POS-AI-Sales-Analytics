@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Unpaid {{ order.order_number }} · Phoenix Broast{% endblock %}
+{% block content %}
+<section class="panel narrow">
+  <p class="eyebrow">Not paid</p>
+  <h1>{{ order.order_number }}</h1>
+  <p class="lede">
+    {{ order.payment_method }} · {{ format_inr(order.total_paise) }}
+    {% if order.source == "OFFLINE" %} · captured offline{% endif %}
+  </p>
+  {% if order.payment_method == "SPLIT" %}<p>Cash collected: {{ format_inr(cash_paid_paise) }} · UPI balance: {{ format_inr(upi_due_paise) }}</p>{% endif %}
+  <p class="unpaid-banner">This order is unpaid. Offline UPI and Razorpay are never marked paid from the device.</p>
+  <ul class="slip-lines">
+    {% for line in order.items %}
+      <li>{{ line.quantity }} × {{ line.name }} <span>{{ format_inr(line.price_paise * line.quantity) }}</span></li>
+    {% endfor %}
+  </ul>
+
+  {% if order.source != "OFFLINE" and gateway and gateway.razorpay_order_id and razorpay_key %}
+    <button type="button" class="gold" id="pay-gateway"
+      data-key="{{ razorpay_key }}"
+      data-amount="{{ gateway.amount_paise }}"
+      data-order-id="{{ gateway.razorpay_order_id }}"
+      data-name="Phoenix Broast">Pay with Razorpay</button>
+    <form id="verify-form" method="post" action="{{ url_for('payments.verify', order_id=order.id) }}" hidden>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input name="razorpay_order_id">
+      <input name="razorpay_payment_id">
+      <input name="razorpay_signature">
+    </form>
+  {% elif order.source != "OFFLINE" %}
+    <p class="fine">The gateway is not configured, so this UPI or Razorpay order stays unpaid.</p>
+  {% else %}
+    <p class="fine">An offline non-cash order stays unpaid. Take cash if the customer pays in notes.</p>
+  {% endif %}
+
+  {% if order.status != "PAID" %}
+    <form method="post" action="{{ url_for('payments.take_cash', order_id=order.id) }}" class="stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button type="submit">{% if order.payment_method == "SPLIT" %}Collect remaining balance in cash{% else %}Customer paid cash instead{% endif %}</button>
+    </form>
+  {% endif %}
+  <p><a href="{{ url_for('cashier.pos') }}">Back to POS</a></p>
+</section>
+{% endblock %}
+{% block scripts %}
+<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+<script>
+  const button = document.getElementById("pay-gateway");
+  if (button && window.Razorpay) {
+    button.addEventListener("click", function () {
+      const form = document.getElementById("verify-form");
+      const checkout = new Razorpay({
+        key: button.dataset.key,
+        amount: Number(button.dataset.amount),
+        currency: "INR",
+        name: button.dataset.name,
+        order_id: button.dataset.orderId,
+        handler: function (response) {
+          form.razorpay_order_id.value = response.razorpay_order_id;
+          form.razorpay_payment_id.value = response.razorpay_payment_id;
+          form.razorpay_signature.value = response.razorpay_signature;
+          form.submit();
+        }
+      });
+      checkout.open();
+    });
+  }
+</script>
+{% endblock %}

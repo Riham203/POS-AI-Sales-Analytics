@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
+  <title>{% block title %}Phoenix Broast{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+</head>
+<body class="{% if request.endpoint == 'auth.login' %}login-page{% endif %}">
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="topbar no-print">
+    <a class="wordmark" href="{{ url_for('cashier.pos') }}">PHOENIX BROAST</a>
+    <p class="tagline">Mysuru · mobile kitchen</p>
+    <nav class="nav" aria-label="Main navigation">
+      {% if current_user.is_authenticated %}
+        {% if current_user.is_admin %}<a href="{{ url_for('admin.dashboard') }}">Office</a>{% endif %}
+        <span class="user-name">{{ current_user.full_name or current_user.username }}</span>
+        <form method="post" action="{{ url_for('auth.logout') }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="linkish">Sign out</button>
+        </form>
+      {% endif %}
+    </nav>
+  </header>
+  <main id="content">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}<ul class="flashes no-print">{% for category, message in messages %}<li class="flash flash-{{ category }}">{{ message }}</li>{% endfor %}</ul>{% endif %}
+    {% endwith %}
+    {% block content %}{% endblock %}
+  </main>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

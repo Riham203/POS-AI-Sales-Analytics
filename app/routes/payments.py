@@ -1,0 +1,118 @@
+"""Gateway payments and the cash fallback for an order that is still pending.
+
+Nothing in this module marks an offline UPI or Razorpay order as PAID.
+"""
+
+from flask import Blueprint, flash, jsonify, redirect, render_template, request, url_for
+from flask_login import current_user
+
+from app.extensions import csrf, db
+from app.models.order import Order
+from app.models.payment import Payment
+from app.models.user import User
+from app.services.payment_service import PaymentError, handle_webhook, settle_as_cash, verify_checkout
+from app.utils.decorators import role_required, wants_json
+
+bp = Blueprint("payments", __name__)
+
+_STAFF = (User.ROLE_CASHIER, User.ROLE_ADMIN)
+
+
+def _visible_order(order_id: int) -> Order | None:
+    order = db.session.get(Order, order_id)
+    if order is None:
+        return None
+    if current_user.role != User.ROLE_ADMIN and order.cashier_id != current_user.id:
+        return None
+    return order
+
+
+@bp.route("/payments/<int:order_id>")
+@role_required(*_STAFF)
+def pending(order_id: int):
+    order = _visible_order(order_id)
+    if order is None:
+        flash("That order is not available.", "warning")
+        return redirect(url_for("cashier.pos"))
+    gateway = next((p for p in order.payments if p.razorpay_order_id), None)
+    cash_paid_paise = sum(
+        int(payment.amount_paise or 0)
+        for payment in order.payments
+        if payment.method == Payment.METHOD_CASH and payment.status == Payment.STATUS_PAID
+    )
+    upi_due_paise = sum(
+        int(payment.amount_paise or 0)
+        for payment in order.payments
+        if payment.method == Payment.METHOD_UPI and payment.status == Payment.STATUS_PENDING
+    )
+    return render_template(
+        "payments/pending.html",
+        order=order,
+        gateway=gateway,
+        cash_paid_paise=cash_paid_paise,
+        upi_due_paise=upi_due_paise,
+        razorpay_key=current_app_key(),
+    )
+
+
+def current_app_key() -> str:
+    from flask import current_app
+
+    return current_app.config.get("RAZORPAY_KEY_ID") or ""
+
+
+@bp.route("/payments/<int:order_id>/verify", methods=["POST"])
+@role_required(*_STAFF)
+def verify(order_id: int):
+    order = _visible_order(order_id)
+    if order is None:
+        return jsonify(error="not_found", paid=False), 404
+    try:
+        verify_checkout(
+            order,
+            razorpay_order_id=(request.form.get("razorpay_order_id") or request_json("razorpay_order_id") or ""),
+            razorpay_payment_id=(request.form.get("razorpay_payment_id") or request_json("razorpay_payment_id") or ""),
+            razorpay_signature=(request.form.get("razorpay_signature") or request_json("razorpay_signature") or ""),
+        )
+    except PaymentError as exc:
+        db.session.rollback()
+        if wants_json():
+            return jsonify(error="unpaid", message=str(exc), paid=False), 400
+        flash(str(exc), "warning")
+        return redirect(url_for("payments.pending", order_id=order.id))
+    if wants_json():
+        return jsonify(paid=order.status == Order.STATUS_PAID, status=order.status, order_number=order.order_number)
+    flash("Payment captured.", "info")
+    return redirect(url_for("receipts.customer", order_id=order.id))
+
+
+@bp.route("/payments/<int:order_id>/cash", methods=["POST"])
+@role_required(*_STAFF)
+def take_cash(order_id: int):
+    order = _visible_order(order_id)
+    if order is None:
+        flash("That order is not available.", "warning")
+        return redirect(url_for("cashier.pos"))
+    try:
+        settle_as_cash(order)
+    except PaymentError as exc:
+        db.session.rollback()
+        flash(str(exc), "warning")
+        return redirect(url_for("payments.pending", order_id=order.id))
+    flash("Recorded as cash and marked paid.", "info")
+    return redirect(url_for("receipts.customer", order_id=order.id))
+
+
+@bp.route("/webhook/razorpay", methods=["POST"])
+@csrf.exempt
+def razorpay_webhook():
+    status, code = handle_webhook(request.get_data(cache=False) or b"", request.headers.get("X-Razorpay-Signature"))
+    return jsonify(status=status), code
+
+
+def request_json(key: str):
+    if not request.is_json:
+        return None
+    data = request.get_json(silent=True) or {}
+    value = data.get(key)
+    return value if isinstance(value, str) else None

@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Shifts · Phoenix Broast{% endblock %}
+{% block content %}
+{% include "admin/_tabs.html" %}
+<div class="page-heading"><div><span class="eyebrow">Operations</span><h1>Shifts</h1><p>Open and closed shifts with drawer reconciliation.</p></div></div>
+<section class="panel"><div class="table-wrap">
+  <table class="sheet">
+    <thead>
+      <tr>
+        <th>Shift</th><th>Status</th><th>Cashier</th><th>Vehicle</th><th>Location</th>
+        <th>Opened</th><th>Closed</th><th>Opening</th><th>Expected</th><th>Counted</th><th>Variance</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in board %}
+        {% set session = row.session %}
+        {% set cash = row.cash %}
+        <tr>
+          <td><strong>{{ session.session_number }}</strong></td>
+          <td><span class="badge {% if row.live %}badge-paid{% elif session.status == 'OPEN' %}badge-unpaid{% else %}badge{% endif %}">{{ 'ACTIVE / LIVE' if row.live else ('OFFLINE' if session.status == 'OPEN' else session.status) }}</span>{% if row.last_seen %}<span class="table-subtitle">Last seen {{ row.last_seen.strftime('%d %b, %H:%M:%S') }}</span>{% endif %}</td>
+          <td>{{ session.cashier.username if session.cashier else "—" }}</td>
+          <td>{{ session.vehicle.vehicle_number if session.vehicle else "—" }}</td>
+          <td>{{ session.location_name or "—" }}</td>
+          <td>{{ session.opened_at.strftime('%d %b, %H:%M') if session.opened_at else '—' }}</td>
+          <td>{{ session.closed_at.strftime('%d %b, %H:%M') if session.closed_at else '—' }}</td>
+          <td>{{ format_inr(cash.opening_paise) }}</td>
+          <td>{{ format_inr(cash.expected_paise) }}</td>
+          <td>{{ format_inr(cash.counted_paise) }}</td>
+          <td>{{ format_inr(cash.variance_paise) }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="11" class="muted">No shifts yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endblock %}

@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Locations · Phoenix Broast{% endblock %}
+{% block content %}
+{% include "admin/_tabs.html" %}
+<div id="locations-page" data-google-maps-key="{{ google_maps_api_key }}">
+<div class="page-heading locations-heading"><div><span class="eyebrow">Business locations</span><h1>Locations</h1><p>Choose verified places for shifts and vehicle tracking.</p></div><button class="button-primary" type="button" onclick="document.getElementById('add-location-dialog').showModal()">＋ Add stop</button></div>
+<section class="location-list">
+  {% for location in locations %}
+  <article class="panel location-card">
+    <form method="post" action="{{ url_for('admin.update_location', location_id=location.id) }}" class="location-edit-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="place_name" value="{{ location.name }}">
+      <input type="hidden" name="latitude" value="{{ location.latitude if location.latitude is not none else '' }}">
+      <input type="hidden" name="longitude" value="{{ location.longitude if location.longitude is not none else '' }}">
+      <input type="hidden" name="place_id" value="{{ location_place_ids.get(location.id, '') }}">
+      <div class="location-fields">
+        <div class="location-place-column"><span class="muted location-label">PLACE / NAME</span><strong class="location-current-name">{{ location.name }}</strong><div class="place-autocomplete" data-placeholder="Search to change this place…"></div><small class="place-status">{% if google_maps_api_key %}Select a Google Maps result to replace this stop.{% else %}Place search unavailable; current place is unchanged.{% endif %}</small></div>
+        <div class="location-coordinates"><span class="muted location-label">RESOLVED COORDINATES</span><output class="coordinate-pill">{% if location.latitude is not none and location.longitude is not none %}{{ '%.5f'|format(location.latitude) }}, {{ '%.5f'|format(location.longitude) }}{% else %}Not resolved{% endif %}</output></div>
+      </div>
+      <div class="location-actions"><label class="check"><input type="checkbox" name="is_active" value="1" {% if location.is_active %}checked{% endif %}> Active</label><button type="submit" class="button-secondary">Save</button><button type="submit" class="button-secondary location-delete" formaction="{{ url_for('admin.delete_location', location_id=location.id) }}" formnovalidate onclick="return confirm('Delete {{ location.name|e }}? This cannot be undone.');">Delete</button></div>
+    </form>
+  </article>
+  {% else %}<section class="panel empty-state">No business locations yet. Add a verified stop below.</section>{% endfor %}
+</section>
+
+<dialog class="edit-dialog location-add-dialog" id="add-location-dialog"><form method="post" class="location-create-form"><div class="dialog-heading"><div><span class="eyebrow">Business locations</span><h2>Add a business location</h2></div><button type="button" class="button-secondary" onclick="document.getElementById('add-location-dialog').close()" aria-label="Close">Close</button></div><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><label>Name<input name="name" maxlength="120" required placeholder="e.g. Vijayanagar, Mysuru"></label><label>Latitude <span class="optional">Optional</span><input name="latitude" inputmode="decimal" placeholder="12.2958"></label><label>Longitude <span class="optional">Optional</span><input name="longitude" inputmode="decimal" placeholder="76.6394"></label><label class="check location-active-check"><input type="checkbox" name="is_active" value="1" checked> Active</label><button type="submit" class="button-primary">Save location</button></form></dialog>
+</div>
+{% endblock %}
+{% block scripts %}{% if google_maps_api_key %}<script src="{{ url_for('static', filename='js/admin_locations.js') }}" defer></script>{% endif %}{% endblock %}

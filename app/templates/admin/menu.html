@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Menu · Phoenix Broast{% endblock %}
+
+{% macro item_rows(rows) %}
+  {% for item in rows %}<tr>
+    <td><strong>{{ item.name }}</strong></td><td>{{ item.category.name if item.category else 'Uncategorized' }}</td>
+    <td>{% if item.price_paise is not none %}{{ format_inr(item.price_paise) }}{% else %}<span class="badge badge-unpaid">Price needed</span>{% endif %}</td>
+    <td><div class="stock-active"><form method="post" action="{{ url_for('admin.toggle_item', item_id=item.id) }}" class="toggle-form"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="status-toggle {% if item.is_sellable %}is-active{% endif %}" {% if item.price_paise is none and not item.is_sellable %}disabled title="Set a price before activation"{% endif %} aria-label="Turn {{ item.name }} {% if item.is_sellable %}off{% else %}on{% endif %}"><span></span></button><span>{{ 'Active' if item.is_sellable else 'Inactive' }}</span></form>{% if item.price_paise is none %}<small class="toggle-hint">Set a price before activation.</small>{% endif %}</div></td>
+    <td class="menu-action"><button type="button" class="button-secondary edit-menu-item" data-url="{{ url_for('admin.update_item', item_id=item.id) }}" data-name="{{ item.name }}" data-category="{{ item.category_id or '' }}" data-price="{{ format_inr_plain(item.price_paise) if item.price_paise is not none else '' }}" data-active="{{ '1' if item.is_active else '0' }}" data-available="{{ '1' if item.is_available else '0' }}" data-needs-price="{{ '1' if item.price_paise is none else '0' }}">{% if item.price_paise is none %}Set Price &amp; Activate{% else %}Edit / Price{% endif %}</button></td>
+  </tr>{% endfor %}
+{% endmacro %}
+
+{% macro combo_rows(rows) %}
+  {% for combo in rows %}
+  <article class="combo-admin-card">
+    <div class="combo-admin-heading"><div><strong>{{ combo.name }}</strong><span class="table-subtitle">{{ format_inr(combo.price_paise) if combo.price_paise is not none else 'Price needed' }}</span></div><div class="combo-admin-state"><form method="post" action="{{ url_for('admin.toggle_combo', combo_id=combo.id) }}" class="toggle-form"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="status-toggle {% if combo.is_sellable %}is-active{% endif %}" {% if combo.price_paise is none and not combo.is_sellable %}disabled title="Set a price before activation"{% endif %} aria-label="Turn {{ combo.name }} {% if combo.is_sellable %}off{% else %}on{% endif %}"><span></span></button><span>{{ 'Active' if combo.is_sellable else 'Inactive' }}</span></form>{% if combo.price_paise is none %}<small class="toggle-hint">Set a price before activation.</small>{% endif %}</div></div>
+    <button type="button" class="button-secondary edit-combo-trigger" data-combo-target="combo-edit-{{ combo.id }}">Edit combo</button>
+    <dialog id="combo-edit-{{ combo.id }}" class="edit-dialog combo-edit-dialog" data-combo-dialog>
+      <form method="post" action="{{ url_for('admin.update_combo', combo_id=combo.id) }}" class="combo-editor combo-component-editor" data-combo-editor>
+        <div class="dialog-heading"><div><span class="eyebrow">Combo</span><h2>Edit {{ combo.name }}</h2></div><button type="button" class="button-secondary" data-close-combo-dialog aria-label="Close">Close</button></div>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <label>Name<input name="name" value="{{ combo.name }}" required></label>
+        <label>Price (₹)<input name="price_rupees" inputmode="decimal" value="{{ format_inr_plain(combo.price_paise) if combo.price_paise is not none else '' }}"></label>
+        <fieldset class="combo-components-fieldset"><legend>Items in this combo</legend>
+          <div class="combo-component-chips" data-component-chips aria-live="polite">
+            {% for item in combo.components %}<span class="combo-component-chip" data-component-chip data-item-id="{{ item.id }}"><span>{{ item.name }}</span><button type="button" class="combo-component-remove" data-remove-component aria-label="Remove {{ item.name }}">×</button></span>{% endfor %}
+          </div>
+          <div class="combo-add-item-row"><select data-add-component aria-label="Choose an active menu item"><option value="">Add an active menu item…</option>{% for item in items if item.is_active %}<option value="{{ item.id }}" data-item-name="{{ item.name }}" {% if item in combo.components %}disabled{% endif %}>{{ item.name }}</option>{% endfor %}</select><button type="button" class="button-secondary" data-add-component-button>Add item</button></div>
+          <div data-component-inputs>{% for item in combo.components %}<input type="hidden" name="component_ids" value="{{ item.id }}" data-component-input>{% endfor %}</div>
+          <p class="fine" data-component-empty {% if combo.components %}hidden{% endif %}>Add at least one item to save this combo.</p>
+        </fieldset>
+        <label class="check"><input type="checkbox" name="is_active" value="1" {% if combo.is_active %}checked{% endif %}> Active</label>
+        <label class="check"><input type="checkbox" name="is_available" value="1" {% if combo.is_available %}checked{% endif %}> Available</label>
+        <div class="dialog-actions"><button type="button" class="button-secondary" data-close-combo-dialog>Cancel</button><button type="submit" class="button-primary">Save details</button></div>
+      </form>
+    </dialog>
+  </article>
+  {% endfor %}
+{% endmacro %}
+
+{% block content %}
+{% include "admin/_tabs.html" %}
+<div class="page-heading"><div><span class="eyebrow">Catalog management</span><h1>Menu</h1><p>Keep current offerings clear and prices up to date.</p></div><button type="button" class="button-primary" id="open-add-catalog">Add to menu</button></div>
+<nav class="menu-sections" aria-label="Menu sections"><a href="#menu-items">Menu items</a><a href="#categories">Categories</a><a href="#combos">Combos</a></nav>
+
+<section class="panel menu-table-panel" id="menu-items"><div class="section-heading"><div><span class="eyebrow">Available for sale</span><h2>Active menu items</h2></div><span class="badge badge-paid">{{ active_menu_count }} active</span></div>
+  <div class="table-wrap"><table class="sheet menu-table"><thead><tr><th>Name</th><th>Category</th><th>Price</th><th>Active</th><th></th></tr></thead><tbody>
+  {% for item in items if item.is_sellable %}{{ item_rows([item]) }}{% else %}<tr><td colspan="5" class="muted">No active menu items.</td></tr>{% endfor %}
+  </tbody></table></div>
+</section>
+<details class="panel inactive-drawer"><summary>Inactive &amp; unpriced items <span class="badge badge-unpaid">{{ inactive_menu_count }}</span></summary><div class="table-wrap"><table class="sheet menu-table"><thead><tr><th>Name</th><th>Category</th><th>Price</th><th>Active</th><th></th></tr></thead><tbody>{% for item in items if not item.is_sellable %}{{ item_rows([item]) }}{% else %}<tr><td colspan="5" class="muted">No inactive items.</td></tr>{% endfor %}</tbody></table></div></details>
+
+<section class="admin-grid menu-management-grid">
+  <section class="panel admin-panel menu-section-panel" id="categories"><div class="section-heading"><div><span class="eyebrow">Organize the menu</span><h2>Active categories</h2></div><span class="badge badge-paid">{{ categories|selectattr('is_active')|list|length }} active</span></div><div class="category-status-list">{% for category in categories if category.is_active %}<div class="category-status-row"><span><strong>{{ category.name }}</strong><small>{{ category.items|length }} items</small></span><form method="post" action="{{ url_for('admin.toggle_category', category_id=category.id) }}" class="toggle-form"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="status-toggle is-active" aria-label="Deactivate {{ category.name }}"><span></span></button><span>Active</span></form></div>{% else %}<p class="muted">No active categories.</p>{% endfor %}</div><details class="inactive-drawer subsection-inactive"><summary>Inactive categories <span class="badge badge-unpaid">{{ categories|rejectattr('is_active')|list|length }}</span></summary><div class="category-status-list">{% for category in categories if not category.is_active %}<div class="category-status-row"><span><strong>{{ category.name }}</strong><small>{{ category.items|length }} items</small></span><form method="post" action="{{ url_for('admin.toggle_category', category_id=category.id) }}" class="toggle-form"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="status-toggle" aria-label="Activate {{ category.name }}"><span></span></button><span>Inactive</span></form></div>{% else %}<p class="muted">No inactive categories.</p>{% endfor %}</div></details></section>
+
+  <section class="panel admin-panel menu-section-panel" id="combos"><div class="section-heading"><div><span class="eyebrow">Bundles</span><h2>Active combos</h2></div><span class="badge badge-paid">{{ combos|selectattr('is_sellable')|list|length }} active</span></div><div class="combo-list">{{ combo_rows(combos|selectattr('is_sellable')|list) }}{% if not combos|selectattr('is_sellable')|list %}<p class="muted">No active combos.</p>{% endif %}</div><details class="inactive-drawer subsection-inactive"><summary>Inactive combos <span class="badge badge-unpaid">{{ combos|rejectattr('is_sellable')|list|length }}</span></summary><div class="combo-list">{{ combo_rows(combos|rejectattr('is_sellable')|list) }}{% if not combos|rejectattr('is_sellable')|list %}<p class="muted">No inactive combos.</p>{% endif %}</div></details></section>
+</section>
+
+<dialog id="add-catalog-dialog" class="edit-dialog catalog-create-dialog"><form method="post" id="add-catalog-form"><div class="dialog-heading"><div><span class="eyebrow">Catalog management</span><h2>Add to menu</h2></div><button type="button" class="button-secondary" id="close-add-catalog" aria-label="Close">Close</button></div><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><label>Entry type<select id="catalog-kind" name="kind"><option value="item">Menu item</option><option value="category">Category</option><option value="combo">Combo</option></select></label><label>Name<input name="name" maxlength="120" required></label>
+  <fieldset data-entry-fields="item"><legend>Menu item details</legend><label>Category<select name="category_id"><option value="">Uncategorized</option>{% for category in categories %}<option value="{{ category.id }}">{{ category.name }}</option>{% endfor %}</select></label><label>Price (₹)<input name="price_rupees" inputmode="decimal" placeholder="Optional for inactive items"></label><label>Description<input name="description" maxlength="255"></label><label class="check"><input type="checkbox" name="is_active" value="1"> Active</label><label class="check"><input type="checkbox" name="is_available" value="1"> Available to sell</label><p class="fine">An item without a price must stay inactive.</p></fieldset>
+  <fieldset data-entry-fields="category" disabled hidden><legend>Category details</legend><label>Sort order<input name="sort_order" inputmode="numeric" value="0"></label></fieldset>
+  <fieldset data-entry-fields="combo" disabled hidden><legend>Combo details</legend><label>Price (₹)<input name="price_rupees" inputmode="decimal" placeholder="Required to activate"></label><label>Components<select name="component_ids" multiple size="5">{% for item in items %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select></label><label class="check"><input type="checkbox" name="is_active" value="1"> Active</label><label class="check"><input type="checkbox" name="is_available" value="1"> Available to sell</label><p class="fine">Set a price before activating this combo.</p></fieldset>
+  <button type="submit" class="button-primary" id="save-catalog-entry">Save menu item</button></form></dialog>
+
+<dialog id="menu-edit-dialog" class="edit-dialog"><form method="post" id="menu-edit-form"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><span class="eyebrow">Menu item</span><h2 id="menu-dialog-title">Edit item</h2><label>Name<input name="name" id="edit-name" maxlength="120" required></label><label>Category<select name="category_id" id="edit-category"><option value="">Uncategorized</option>{% for category in categories %}<option value="{{ category.id }}">{{ category.name }}</option>{% endfor %}</select></label><label>Price (₹)<input name="price_rupees" id="edit-price" inputmode="decimal" placeholder="Enter price"></label><label class="check"><input type="checkbox" name="is_active" id="edit-active" value="1"> Active on register</label><label class="check"><input type="checkbox" name="is_available" id="edit-available" value="1"> Available to sell</label><p class="fine">Prices are saved as integer paise.</p><div class="dialog-actions"><button type="button" class="button-secondary" id="cancel-edit">Cancel</button><button type="submit" id="save-item" class="button-primary">Save item</button></div></form></dialog>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/admin_menu.js') }}" defer></script>{% endblock %}

@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}{{ "Kitchen" if is_kitchen else "Receipt" }} {{ order.order_number }}{% endblock %}
+{% block content %}
+<article class="slip">
+  <header class="slip-head">
+    <p class="wordmark">Phoenix Broast</p>
+    <p>Mysuru</p>
+    <p>{{ "KITCHEN" if is_kitchen else "CUSTOMER" }}</p>
+    {% if job and job.is_reprint %}<p class="reprint">REPRINT</p>{% endif %}
+  </header>
+  {% if order.status != "PAID" %}
+    <p class="unpaid-banner">NOT PAID</p>
+  {% endif %}
+  <p>{{ order.order_number }}</p>
+  <p>{{ order.created_at }}{% if order.session and order.session.location_name %} · {{ order.session.location_name }}{% endif %}</p>
+  {% if order.customer_name %}<p>{{ order.customer_name }}</p>{% endif %}
+  <ul class="slip-lines">
+    {% for line in order.items %}
+      <li>
+        <span>{{ line.quantity }} × {{ line.name }}{% if line.notes %} ({{ line.notes }}){% endif %}</span>
+        {% if not is_kitchen %}<span>{{ format_inr(line.price_paise * line.quantity) }}</span>{% endif %}
+      </li>
+    {% endfor %}
+  </ul>
+  {% if not is_kitchen %}
+    <p class="slip-total">Total {{ format_inr(order.total_paise) }}</p>
+    <p>{{ order.payment_method or "—" }} · {{ order.status }}</p>
+    {% if cash_received_paise is not none and change_due_paise is not none %}
+      <p>{{ "Cash applied" if order.payment_method == "SPLIT" else "Cash received" }} {{ format_inr(cash_received_paise) }}</p>
+      {% if order.payment_method == "SPLIT" %}<p>UPI paid {{ format_inr(upi_paid_paise) }}</p>{% endif %}
+      <p>Change returned {{ format_inr(change_due_paise) }}</p>
+    {% endif %}
+    {% if order.source == "OFFLINE" %}<p>Offline capture</p>{% endif %}
+  {% endif %}
+  <p class="fine">Thank you.</p>
+</article>
+{% if order.status == "PAID" %}
+  <form method="post" action="{{ url_for('receipts.update_status', order_id=order.id) }}" class="no-print inline-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="kind" value="{{ kind }}">
+    <button type="button" onclick="window.print()">Print 80mm</button>
+    <button type="submit" name="action" value="printed">Mark printed</button>
+    <button type="submit" name="action" value="reprint">Reprint</button>
+    {% if not is_kitchen %}
+      <a href="{{ url_for('receipts.kitchen', order_id=order.id) }}">Kitchen ticket</a>
+    {% else %}
+      <a href="{{ url_for('receipts.customer', order_id=order.id) }}">Customer slip</a>
+    {% endif %}
+  </form>
+{% endif %}
+{% endblock %}

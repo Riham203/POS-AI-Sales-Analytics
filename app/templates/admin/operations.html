@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}Operations · Phoenix Broast{% endblock %}
+{% block content %}
+{% include "admin/_tabs.html" %}
+<section class="panel">
+  <p class="eyebrow">Operations</p>
+  <h1>People, vans, stops, stock</h1>
+
+  <h2>Staff</h2>
+  <ul>
+    {% for user in users %}
+      <li>{{ user.username }} · {{ user.role }} · {{ user.full_name or "—" }}{% if not user.is_active %} · inactive{% endif %}</li>
+    {% endfor %}
+  </ul>
+  <form method="post" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="kind" value="user">
+    <label>Username <input name="username" required></label>
+    <label>Email <input name="email" type="email" required></label>
+    <label>Full name <input name="full_name"></label>
+    <label>Password <input name="password" type="password" required minlength="8" autocomplete="new-password"></label>
+    <label>Role
+      <select name="role">
+        <option value="CASHIER">Cashier</option>
+        <option value="ADMIN">Admin</option>
+      </select>
+    </label>
+    <button type="submit">Add staff</button>
+  </form>
+
+  <h2>Vehicles</h2>
+  <ul>
+    {% for vehicle in vehicles %}
+      <li>{{ vehicle.vehicle_number }} · {{ vehicle.name }}{% if not vehicle.is_active %} · inactive{% endif %}</li>
+    {% endfor %}
+  </ul>
+  <form method="post" class="inline-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="kind" value="vehicle">
+    <label>Number <input name="vehicle_number" required></label>
+    <label>Name <input name="name" required></label>
+    <button type="submit">Add vehicle</button>
+  </form>
+
+  <h2>Stops</h2>
+  <ul>
+    {% for loc in locations %}
+      <li>{{ loc.name }}{% if loc.latitude is not none %} · {{ loc.latitude }}, {{ loc.longitude }}{% endif %}</li>
+    {% endfor %}
+  </ul>
+  <form method="post" class="inline-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="kind" value="location">
+    <label>Name <input name="name" required></label>
+    <button type="submit">Add stop</button>
+  </form>
+
+  <h2>Stock</h2>
+  {% for row in inventory %}
+    <form method="post" class="inline-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="kind" value="inventory">
+      <input type="hidden" name="inventory_id" value="{{ row.id }}">
+      <p>{{ row.menu_item.name }}</p>
+      <label>On hand <input name="quantity_on_hand" inputmode="numeric" value="{{ row.quantity_on_hand }}" required></label>
+      <label>Alert at <input name="low_stock_threshold" inputmode="numeric" value="{{ row.low_stock_threshold }}" required></label>
+      <button type="submit">Save stock</button>
+    </form>
+  {% endfor %}
+</section>
+{% endblock %}
