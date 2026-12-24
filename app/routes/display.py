@@ -1,9 +1,11 @@
 """Read-only customer-facing payment QR screen and polling endpoint."""
 
+import base64
+import io
 import json
 from datetime import datetime, timezone
 
-from flask import Blueprint, current_app, jsonify, render_template, request
+from flask import Blueprint, current_app, jsonify, render_template, request, url_for
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from sqlalchemy import select
 
@@ -54,6 +56,8 @@ def _idle_payload() -> dict:
         "amount_paise": 0,
         "razorpay_order_id": None,
         "razorpay_key_id": None,
+        "checkout_url": None,
+        "receipt_url": None,
     }
 
 
@@ -82,13 +86,8 @@ def _qr_payload(payment: Payment, qr: dict, order_id: int | None) -> dict | None
     status = "pending"
     if order.status == Order.STATUS_PAID or payment.status == Payment.STATUS_PAID:
         status = "paid"
-        if order_id is None:
-            credited = db.session.scalar(select(PaymentEvent).where(
-                PaymentEvent.payment_id == payment.id,
-                PaymentEvent.event_type == "qr_code.credited",
-            ).order_by(PaymentEvent.id.desc()).limit(1))
-            if credited is None or (datetime.now(timezone.utc) - _as_utc(credited.created_at)).total_seconds() > 12:
-                return None
+        if order_id is None and not _recent_event(payment, ("qr_code.credited", "payment.captured", "order.paid")):
+            return None
     elif order.status in (Order.STATUS_CANCELLED, Order.STATUS_REFUNDED) or payment.status in (Payment.STATUS_FAILED, Payment.STATUS_REFUNDED):
         status = "closed"
     elif order.status != Order.STATUS_PENDING or payment.status != Payment.STATUS_PENDING:
@@ -106,7 +105,7 @@ def _qr_payload(payment: Payment, qr: dict, order_id: int | None) -> dict | None
             return None
         elif (datetime.now(timezone.utc) - _as_utc(order.created_at)).total_seconds() > 12:
             return None
-    return {
+    return _with_customer_qr(order, {
         "status": status,
         "qr_image_url": qr.get("image_url"),
         "qr_string": qr.get("qr_string"),
@@ -115,7 +114,8 @@ def _qr_payload(payment: Payment, qr: dict, order_id: int | None) -> dict | None
         "amount_paise": int(payment.amount_paise or 0),
         "razorpay_order_id": None,
         "razorpay_key_id": None,
-    }
+        "checkout_url": None,
+    })
 
 
 def _checkout_payload(payment: Payment, order_id: int | None) -> dict | None:
@@ -139,7 +139,8 @@ def _checkout_payload(payment: Payment, order_id: int | None) -> dict | None:
     public_key = (current_app.config.get("RAZORPAY_KEY_ID") or "").strip()
     if not public_key.startswith("rzp_"):
         public_key = ""
-    return {
+    checkout_url = _customer_checkout_url(order) if status == "pending" else None
+    return _with_customer_qr(order, {
         "status": status,
         "qr_image_url": None,
         "qr_string": None,
@@ -147,7 +148,45 @@ def _checkout_payload(payment: Payment, order_id: int | None) -> dict | None:
         "amount_paise": int(payment.amount_paise or 0),
         "razorpay_order_id": payment.razorpay_order_id if status == "pending" else None,
         "razorpay_key_id": public_key if status == "pending" and public_key else None,
-    }
+        "checkout_url": checkout_url,
+    })
+
+
+def _customer_checkout_url(order: Order) -> str:
+    """Phone-facing page that opens Razorpay Checkout for this order."""
+    return url_for("display.qr_screen", token=order_display_token(order.id), pay=1, _external=True)
+
+
+def _with_customer_qr(order: Order, payload: dict) -> dict:
+    """Fill a scannable image and the receipt link the counter polls for."""
+    payload["receipt_url"] = (
+        url_for("receipts.customer", order_id=order.id) if payload.get("status") == "paid" else None
+    )
+    if payload.get("status") == "pending" and not payload.get("qr_image_url"):
+        payment_url = payload.get("qr_string") or payload.get("checkout_url")
+        if payment_url and not payload.get("qr_string"):
+            payload["qr_string"] = payment_url
+        payload["qr_image_url"] = _qr_image_data_uri(payment_url) if payment_url else None
+    return payload
+
+
+def _qr_image_data_uri(payload: str | None) -> str | None:
+    """PNG data URI for a UPI string or the checkout URL. Empty when encoding fails."""
+    text = str(payload or "").strip()
+    if not text or len(text) > 1500:
+        return None
+    try:
+        import segno
+    except ImportError:
+        current_app.logger.info("qr image unavailable: encoder missing")
+        return None
+    try:
+        image = io.BytesIO()
+        segno.make(text, error="m").save(image, kind="png", scale=8, border=2)
+    except Exception:
+        current_app.logger.info("qr image unavailable: encode failed")
+        return None
+    return "data:image/png;base64," + base64.b64encode(image.getvalue()).decode("ascii")
 
 
 def _recent_event(payment: Payment, kinds: tuple[str, ...], seconds: int = 12) -> bool:

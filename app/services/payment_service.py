@@ -212,11 +212,8 @@ def verify_checkout(order: Order, *, razorpay_order_id: str, razorpay_payment_id
 def handle_webhook(raw: bytes, signature_header: str | None) -> tuple[str, int]:
     """Idempotent Razorpay webhook. Invalid signatures never settle an order."""
     secret = current_app.config.get("RAZORPAY_WEBHOOK_SECRET") or ""
-    if not secret or not signature_header:
-        return "rejected", 400
-    expected = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, signature_header):
-        logger.info("razorpay webhook signature rejected")
+    if not _webhook_signature_ok(secret, raw if isinstance(raw, bytes) else b"", signature_header):
+        logger.info("razorpay webhook signature mismatch")
         return "rejected", 400
     try:
         payload = json.loads(raw.decode() or "{}")
@@ -260,60 +257,79 @@ def _apply_webhook_event(payload: dict, event: PaymentEvent) -> None:
             event.payment = payment
         event.status = "IGNORED"
         return
-    if kind == "order.paid":
-        _apply_order_paid(payload, event)
+    if kind in ("payment.captured", "order.paid", "payment.failed"):
+        _apply_settlement_event(payload, event, kind)
         return
-    entity = (((payload.get("payload") or {}).get("payment") or {}).get("entity") or {})
-    payment = _payment_for_gateway_order(str(entity.get("order_id") or ""), event)
+    event.status = "IGNORED"
+
+
+def _webhook_signature_ok(secret: str, raw: bytes, signature_header: str | None) -> bool:
+    """HMAC-SHA256 of the raw body, compared in constant time. Never logs the secret."""
+    header = str(signature_header or "").strip()
+    if not secret or not header:
+        return False
+    expected = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    if len(header) != len(expected):
+        return False
+    return hmac.compare_digest(expected, header)
+
+
+def _entity(payload: dict, name: str) -> dict:
+    body = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+    entity = ((body.get(name) or {}).get("entity") if isinstance(body.get(name), dict) else {}) or {}
+    return entity if isinstance(entity, dict) else {}
+
+
+def _note_map(entity: dict) -> dict:
+    notes = entity.get("notes")
+    if not isinstance(notes, dict):
+        return {}
+    return {str(key): value for key, value in notes.items() if isinstance(value, str)}
+
+
+def _apply_settlement_event(payload: dict, event: PaymentEvent, kind: str) -> None:
+    """Mark a captured or paid webhook once order id, order code, and QR id agree."""
+    payment_entity = _entity(payload, "payment")
+    order_entity = _entity(payload, "order")
+    payment = _match_webhook_payment(payload, event)
     if payment is None:
         return
-    order = payment.order
     if kind == "payment.failed":
         payment.status = Payment.STATUS_FAILED
         event.status = "PROCESSED"
         return
-    if kind != "payment.captured":
-        event.status = "IGNORED"
-        return
-    if int(entity.get("amount") or -1) != int(payment.amount_paise) or entity.get("currency") != "INR":
-        payment.status = Payment.STATUS_FAILED
-        event.status = "FAILED"
-        return
-    payment.razorpay_payment_id = str(entity.get("id") or "")[:80] or None
-    payment.gateway_event_id = event.gateway_event_id
-    _mark_paid(order, payment)
-    record_audit("payment_webhook", entity="order", entity_id=order.id, detail=order.order_number)
-
-
-def _apply_order_paid(payload: dict, event: PaymentEvent) -> None:
-    """Settle a fallback Razorpay order once the signed order.paid event matches."""
-    body = payload.get("payload") or {}
-    order_entity = ((body.get("order") or {}).get("entity") or {})
-    payment_entity = ((body.get("payment") or {}).get("entity") or {})
-    if not isinstance(order_entity, dict):
-        order_entity = {}
-    if not isinstance(payment_entity, dict):
-        payment_entity = {}
-    rp_order_id = str(order_entity.get("id") or payment_entity.get("order_id") or "")
-    payment = _payment_for_gateway_order(rp_order_id, event)
-    if payment is None:
-        return
-    amounts = [_exact_paise(value) for value in (order_entity.get("amount"), payment_entity.get("amount")) if value is not None]
-    currencies = [value for value in (order_entity.get("currency"), payment_entity.get("currency")) if value is not None]
-    mismatched = (
-        not amounts
-        or any(value is None or value != int(payment.amount_paise) for value in amounts)
-        or not currencies
-        or any(value != "INR" for value in currencies)
-    )
-    linked_order = str(payment_entity.get("order_id") or "")
-    if mismatched or (linked_order and linked_order != rp_order_id) or (order_entity.get("status") not in (None, "paid")):
-        if mismatched:
+    if kind == "payment.captured":
+        amount = _exact_paise(payment_entity.get("amount"))
+        if amount != int(payment.amount_paise) or payment_entity.get("currency") != "INR":
             payment.status = Payment.STATUS_FAILED
             event.status = "FAILED"
-        else:
-            event.status = "IGNORED"
-        return
+            return
+    else:
+        amounts = [
+            _exact_paise(value)
+            for value in (order_entity.get("amount"), payment_entity.get("amount"))
+            if value is not None
+        ]
+        currencies = [
+            value for value in (order_entity.get("currency"), payment_entity.get("currency")) if value is not None
+        ]
+        linked_order = str(payment_entity.get("order_id") or "")
+        rp_order_id = str(order_entity.get("id") or payment_entity.get("order_id") or "")
+        mismatched = (
+            not amounts
+            or any(value is None or value != int(payment.amount_paise) for value in amounts)
+            or not currencies
+            or any(value != "INR" for value in currencies)
+            or (linked_order and rp_order_id and linked_order != rp_order_id)
+            or order_entity.get("status") not in (None, "paid")
+        )
+        if mismatched:
+            if not amounts or any(value is None or value != int(payment.amount_paise) for value in amounts):
+                payment.status = Payment.STATUS_FAILED
+                event.status = "FAILED"
+            else:
+                event.status = "IGNORED"
+            return
     if payment_entity.get("id"):
         payment.razorpay_payment_id = str(payment_entity.get("id"))[:80]
     payment.gateway_event_id = event.gateway_event_id
@@ -321,15 +337,51 @@ def _apply_order_paid(payload: dict, event: PaymentEvent) -> None:
     record_audit("payment_webhook", entity="order", entity_id=payment.order.id, detail=payment.order.order_number)
 
 
-def _payment_for_gateway_order(rp_order_id: str, event: PaymentEvent) -> Payment | None:
-    """Attach a signed order webhook to its pending payment. None means already finished."""
-    if not rp_order_id:
+def _match_webhook_payment(payload: dict, event: PaymentEvent) -> Payment | None:
+    """Resolve a signed event by Razorpay order id, our order code, or QR id."""
+    payment_entity = _entity(payload, "payment")
+    order_entity = _entity(payload, "order")
+    qr_entity = _entity(payload, "qr_code")
+    notes = _note_map(payment_entity)
+    notes.update(_note_map(order_entity))
+    rp_order_id = str(payment_entity.get("order_id") or order_entity.get("id") or "").strip()
+    order_code = str(notes.get("order_code") or "").strip()[:32]
+    qr_id = str(qr_entity.get("id") or payment_entity.get("qr_code_id") or "").strip()
+    found: dict[str, Payment] = {}
+    if rp_order_id:
+        match = db.session.scalar(select(Payment).where(Payment.razorpay_order_id == rp_order_id))
+        if match is not None:
+            found["razorpay_order_id"] = match
+    if order_code:
+        order = db.session.scalar(select(Order).where(Order.order_number == order_code))
+        if order is not None:
+            match = db.session.scalar(
+                select(Payment)
+                .where(
+                    Payment.order_id == order.id,
+                    Payment.method.in_((Payment.METHOD_UPI, Payment.METHOD_RAZORPAY)),
+                )
+                .order_by(Payment.id.desc())
+            )
+            if match is not None:
+                found["order_code"] = match
+    if qr_id:
+        match = _payment_for_qr(qr_id)
+        if match is not None:
+            found["qr_id"] = match
+    distinct = {item.id: item for item in found.values()}
+    if len(distinct) != 1:
+        logger.info(
+            "razorpay webhook lookup mismatch: event=%s has_order_id=%s has_order_code=%s has_qr_id=%s matches=%s",
+            event.event_type,
+            bool(rp_order_id),
+            bool(order_code),
+            bool(qr_id),
+            len(distinct),
+        )
         event.status = "IGNORED"
         return None
-    payment = db.session.scalar(select(Payment).where(Payment.razorpay_order_id == rp_order_id))
-    if payment is None:
-        event.status = "IGNORED"
-        return None
+    payment = next(iter(distinct.values()))
     event.payment = payment
     order = payment.order
     if order.source == Order.SOURCE_OFFLINE:
@@ -482,7 +534,6 @@ def _fallback_razorpay_order(payment: Payment) -> None:
                 "amount": upi_paise,
                 "currency": "INR",
                 "receipt": payment.order.order_number[:40],
-                "payment_capture": 1,
                 "notes": {"order_code": payment.order.order_number},
             },
         )

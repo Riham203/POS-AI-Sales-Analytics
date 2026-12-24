@@ -64,6 +64,7 @@ def pending(order_id: int):
         razorpay_key=current_app_key(),
         has_customer_qr=has_customer_qr,
         display_qr_url=url_for("display.qr_screen", token=order_display_token(order.id)) if has_payment_display else None,
+        display_status_url=url_for("display.qr_status", token=order_display_token(order.id)) if order.source != Order.SOURCE_OFFLINE else None,
     )
 
 
@@ -119,7 +120,9 @@ def take_cash(order_id: int):
 @bp.route("/webhooks/razorpay", methods=["POST"])
 @csrf.exempt
 def razorpay_webhook():
-    status, code = handle_webhook(request.get_data(cache=False) or b"", request.headers.get("X-Razorpay-Signature"))
+    # Signature is HMAC-SHA256 over these exact bytes. Do not parse the body first.
+    raw = request.get_data(cache=False, as_text=False) or b""
+    status, code = handle_webhook(raw, request.headers.get("X-Razorpay-Signature"))
     return jsonify(status=status), code
 
 

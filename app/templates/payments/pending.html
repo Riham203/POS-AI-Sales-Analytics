@@ -69,5 +69,18 @@
       checkout.open();
     });
   }
+  const statusUrl = {{ display_status_url|tojson }};
+  if (statusUrl) {
+    const watchPayment = async () => {
+      try {
+        const response = await fetch(statusUrl, { cache: "no-store", credentials: "same-origin" });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (data.status === "paid" && data.receipt_url) window.location.assign(data.receipt_url);
+      } catch (_error) { /* keep the pending bill on screen until the next poll */ }
+    };
+    watchPayment();
+    setInterval(watchPayment, 2500);
+  }
 </script>
 {% endblock %}
