@@ -34,7 +34,7 @@
     <div class="amount" id="amount" hidden></div>
     <div class="code" id="code"></div>
     <div class="qr-wrap" id="qr-wrap" hidden><img id="qr-image" alt="Razorpay UPI payment QR code"><div id="qr-string" class="qr-string" hidden></div></div>
-    <a class="pay-link" id="checkout-link" href="#pay" hidden>Pay with UPI</a>
+    <a class="pay-link" id="checkout-link" href="#pay" hidden>Open Razorpay Checkout</a>
     <p class="reference" id="reference" hidden></p>
     <div class="state" id="state">Waiting for an order…</div>
   </main>
@@ -67,42 +67,38 @@
         const data = await response.json();
         if ((data.status === "paid" || data.status === "closed") && data.order_code === ignoredTerminalCode) { showIdle(); return; }
         if (data.status === "idle") { showIdle(); return; }
-        const hasImage = data.status === "pending" && !!data.qr_image_url;
-        const hasCheckout = data.status === "pending" && !!data.razorpay_order_id && !!data.razorpay_key_id;
-        heading.textContent = data.status === "paid" ? "Payment received" : data.status === "closed" ? "Payment closed" : "Scan to pay";
-        hint.textContent = data.status === "paid" ? "Thank you. Your payment is confirmed." : data.status === "closed" ? "This payment is no longer active." : hasCheckout ? "Scan the QR or tap Pay with UPI." : "Use any supported UPI app to complete your payment.";
+        const hasImage = data.status === "pending" && /^(https?:|data:image\/)/.test(data.qr_image_url || "");
+        const hasCheckout = data.status === "pending" && !hasImage && !!data.razorpay_order_id && !!data.razorpay_key_id;
+        heading.textContent = data.status === "paid" ? "Payment received" : data.status === "closed" ? "Payment closed" : hasCheckout ? "Pay with Razorpay" : "Scan to pay";
+        hint.textContent = data.status === "paid" ? "Thank you. Your payment is confirmed." : data.status === "closed" ? "This payment is no longer active." : hasCheckout ? "UPI QR is unavailable. Open Razorpay Checkout to pay." : "Use any supported UPI app to complete your payment.";
         code.textContent = data.order_code ? "Order " + data.order_code : "";
         amount.textContent = money(data.amount_paise); amount.hidden = data.status === "closed";
         state.className = "state" + (data.status === "paid" ? " paid" : data.status === "closed" ? " closed" : "");
-        state.textContent = data.status === "paid" ? "PAID" : data.status === "closed" ? "Closed" : "Pending UPI payment";
-        wrap.hidden = !hasImage && !(data.status === "pending" && data.qr_string && !data.qr_image_url);
+        state.textContent = data.status === "paid" ? "PAID" : data.status === "closed" ? "Closed" : hasCheckout ? "Waiting for Razorpay Checkout" : "Pending UPI payment";
+        wrap.hidden = !hasImage;
         image.hidden = !hasImage;
         if (hasImage && image.dataset.payload !== data.qr_image_url) {
           image.dataset.payload = data.qr_image_url;
           image.src = data.qr_image_url;
         }
         if (!hasImage) { image.removeAttribute("src"); image.dataset.payload = ""; }
-        qrString.hidden = !(!hasImage && data.qr_string);
-        qrString.textContent = !hasImage ? (data.qr_string || "") : "";
+        qrString.hidden = true;
+        qrString.textContent = "";
         checkout.hidden = !hasCheckout;
+        checkout.textContent = "Open Razorpay Checkout";
         checkout.dataset.key = data.razorpay_key_id || "";
         checkout.dataset.amount = String(data.amount_paise || 0);
         checkout.dataset.orderId = data.razorpay_order_id || "";
         checkout.dataset.orderCode = data.order_code || "";
         reference.hidden = !hasCheckout;
-        reference.textContent = hasCheckout ? "Razorpay order " + data.razorpay_order_id : "";
-        const phoneCheckout = new URLSearchParams(location.search).get("pay") === "1";
-        if (data.status === "paid" && data.receipt_url && !phoneCheckout && !clearTimer) {
+        reference.textContent = hasCheckout ? "Order " + (data.order_code || "") + " · " + data.razorpay_order_id : "";
+        if (data.status === "paid" && data.receipt_url && !clearTimer) {
           clearTimer = setTimeout(() => { window.location.assign(data.receipt_url); }, 900);
           return;
         }
         if ((data.status === "paid" || data.status === "closed") && !clearTimer) {
           ignoredTerminalCode = data.order_code || "";
           clearTimer = setTimeout(() => { showIdle(); clearTimer = null; }, 3500);
-        }
-        if (phoneCheckout && hasCheckout && !checkout.dataset.opened) {
-          checkout.dataset.opened = "1";
-          openCheckout();
         }
       } catch (_error) { state.textContent = "Waiting for payment updates…"; }
     }

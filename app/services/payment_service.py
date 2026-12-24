@@ -353,18 +353,9 @@ def _match_webhook_payment(payload: dict, event: PaymentEvent) -> Payment | None
         if match is not None:
             found["razorpay_order_id"] = match
     if order_code:
-        order = db.session.scalar(select(Order).where(Order.order_number == order_code))
-        if order is not None:
-            match = db.session.scalar(
-                select(Payment)
-                .where(
-                    Payment.order_id == order.id,
-                    Payment.method.in_((Payment.METHOD_UPI, Payment.METHOD_RAZORPAY)),
-                )
-                .order_by(Payment.id.desc())
-            )
-            if match is not None:
-                found["order_code"] = match
+        match = _upi_payment_for_order_code(order_code)
+        if match is not None:
+            found["order_code"] = match
     if qr_id:
         match = _payment_for_qr(qr_id)
         if match is not None:
@@ -397,6 +388,23 @@ def _match_webhook_payment(payload: dict, event: PaymentEvent) -> Payment | None
         event.status = "PROCESSED"
         return None
     return payment
+
+
+def _upi_payment_for_order_code(order_code: str) -> Payment | None:
+    """UPI leg of a cash, UPI, or split tender. Pending wins so a captured webhook settles the open balance."""
+    order = db.session.scalar(select(Order).where(Order.order_number == order_code))
+    if order is None:
+        return None
+    rows = db.session.scalars(
+        select(Payment)
+        .where(
+            Payment.order_id == order.id,
+            Payment.method.in_((Payment.METHOD_UPI, Payment.METHOD_RAZORPAY)),
+        )
+        .order_by(Payment.id.desc())
+    ).all()
+    pending = next((row for row in rows if row.status == Payment.STATUS_PENDING), None)
+    return pending or (rows[0] if rows else None)
 
 
 def _payment_for_qr(qr_id: str) -> Payment | None:
@@ -578,7 +586,8 @@ def _try_create_upi_qr(payment: Payment) -> None:
         _fallback_razorpay_order(payment)
         return
     qr_id = str(data.get("id") or "")
-    if not qr_id or not (data.get("image_url") or data.get("qr_string")):
+    image_url, image_content = _razorpay_qr_images(data)
+    if not qr_id or not (image_url or image_content):
         _log_gateway_failure("QR create", _GatewayCallError(200, "missing_qr_image"))
         _fallback_razorpay_order(payment)
         return
@@ -587,11 +596,64 @@ def _try_create_upi_qr(payment: Payment) -> None:
         payment=payment, event_type="upi_qr_created",
         gateway_event_id=f"local-upi-qr-{payment.id}"[:128],
         raw_payload=json.dumps({
-            "qr_code_id": qr_id, "image_url": data.get("image_url"),
-            "qr_string": data.get("qr_string"), "status": data.get("status"), "active": True,
+            "qr_code_id": qr_id,
+            "image_url": image_url,
+            "image_content": image_content,
+            "status": data.get("status"),
+            "active": True,
             "close_by": data.get("close_by"),
         })[:20000], status="PROCESSED",
     ))
+
+
+def _razorpay_qr_images(data: dict) -> tuple[str | None, str | None]:
+    """Return Razorpay's own image URL and image_content. UPI strings are not images."""
+    url = data.get("image_url")
+    image_url = url.strip() if isinstance(url, str) and url.strip().startswith(("https://", "http://")) else None
+    content = _image_content_src(data.get("image_content"))
+    if image_url and content and len(content) > 12000:
+        content = None
+    if content and not image_url and len(content) > 18000:
+        return None, None
+    return (image_url[:2000] if image_url else None), content
+
+
+def _image_content_src(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = "".join(value.split())
+    if text.startswith("data:image/"):
+        header, _, encoded = text.partition(",")
+        if not encoded or not _looks_like_image(encoded):
+            return None
+        return f"{header},{encoded}"
+    if not _looks_like_image(text):
+        return None
+    raw = base64.b64decode(text, validate=True)
+    if raw.startswith(b"\x89PNG"):
+        mime = "image/png"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif raw.startswith(b"GIF87a") or raw.startswith(b"GIF89a"):
+        mime = "image/gif"
+    elif raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        mime = "image/webp"
+    else:
+        return None
+    return f"data:{mime};base64,{text}"
+
+
+def _looks_like_image(encoded: str) -> bool:
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError):
+        return False
+    return (
+        raw.startswith(b"\x89PNG")
+        or raw.startswith(b"\xff\xd8\xff")
+        or raw.startswith((b"GIF87a", b"GIF89a"))
+        or (raw.startswith(b"RIFF") and raw[8:12] == b"WEBP")
+    )
 
 
 def _retire_active_qr_events() -> None:
