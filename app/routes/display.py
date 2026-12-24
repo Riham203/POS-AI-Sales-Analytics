@@ -141,13 +141,26 @@ def _checkout_payload(payment: Payment, order_id: int | None) -> dict | None:
     # Order fallback has no Razorpay QR image. The display opens Checkout instead.
     return _with_receipt(order, {
         "status": status,
-        "qr_image_url": None,
+        # The QR opens this customer payment page on the customer's phone;
+        # the page keeps the Razorpay Checkout button available there.
+        "qr_image_url": _checkout_page_qr_url(order, status),
         "qr_string": None,
         "order_code": order.order_number,
         "amount_paise": int(payment.amount_paise or 0),
         "razorpay_order_id": payment.razorpay_order_id if status == "pending" else None,
         "razorpay_key_id": public_key if status == "pending" and public_key else None,
     })
+
+
+def _checkout_page_qr_url(order: Order, status: str) -> str | None:
+    if status != "pending":
+        return None
+    target = url_for("display.qr_screen", token=order_display_token(order.id), _external=True)
+    # QRServer returns a PNG QR image. The encoded URL contains only the
+    # short lived, signed display token, never gateway credentials.
+    from urllib.parse import quote
+
+    return "https://api.qrserver.com/v1/create-qr-code/?size=320x320&data=" + quote(target, safe="")
 
 
 def _with_receipt(order: Order, payload: dict) -> dict:

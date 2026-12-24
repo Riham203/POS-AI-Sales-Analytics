@@ -68,9 +68,9 @@
         if ((data.status === "paid" || data.status === "closed") && data.order_code === ignoredTerminalCode) { showIdle(); return; }
         if (data.status === "idle") { showIdle(); return; }
         const hasImage = data.status === "pending" && /^(https?:|data:image\/)/.test(data.qr_image_url || "");
-        const hasCheckout = data.status === "pending" && !hasImage && !!data.razorpay_order_id && !!data.razorpay_key_id;
-        heading.textContent = data.status === "paid" ? "Payment received" : data.status === "closed" ? "Payment closed" : hasCheckout ? "Pay with Razorpay" : "Scan to pay";
-        hint.textContent = data.status === "paid" ? "Thank you. Your payment is confirmed." : data.status === "closed" ? "This payment is no longer active." : hasCheckout ? "UPI QR is unavailable. Open Razorpay Checkout to pay." : "Use any supported UPI app to complete your payment.";
+        const hasCheckout = data.status === "pending" && !!data.razorpay_order_id && !!data.razorpay_key_id;
+        heading.textContent = data.status === "paid" ? "Payment received" : data.status === "closed" ? "Payment closed" : hasCheckout && !hasImage ? "Pay with Razorpay" : "Scan to pay";
+        hint.textContent = data.status === "paid" ? "Thank you. Your payment is confirmed." : data.status === "closed" ? "This payment is no longer active." : hasCheckout && !hasImage ? "Scan to open this payment page, then use Razorpay Checkout." : "Use any supported UPI app to complete your payment.";
         code.textContent = data.order_code ? "Order " + data.order_code : "";
         amount.textContent = money(data.amount_paise); amount.hidden = data.status === "closed";
         state.className = "state" + (data.status === "paid" ? " paid" : data.status === "closed" ? " closed" : "");
