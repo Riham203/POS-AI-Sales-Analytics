@@ -46,11 +46,15 @@ def pending(order_id: int):
         for payment in order.payments
         if payment.method == Payment.METHOD_UPI and payment.status == Payment.STATUS_PENDING
     )
+    pending_upi = [
+        payment for payment in order.payments
+        if payment.method == Payment.METHOD_UPI and payment.status == Payment.STATUS_PENDING
+    ]
     has_customer_qr = any(
-        payment.method == Payment.METHOD_UPI and payment.status == Payment.STATUS_PENDING
-        and any(event.event_type == "upi_qr_created" for event in payment.events)
-        for payment in order.payments
+        any(event.event_type == "upi_qr_created" for event in payment.events)
+        for payment in pending_upi
     )
+    has_payment_display = has_customer_qr or any(payment.razorpay_order_id for payment in pending_upi)
     return render_template(
         "payments/pending.html",
         order=order,
@@ -58,7 +62,8 @@ def pending(order_id: int):
         cash_paid_paise=cash_paid_paise,
         upi_due_paise=upi_due_paise,
         razorpay_key=current_app_key(),
-        display_qr_url=url_for("display.qr_screen", token=order_display_token(order.id)) if has_customer_qr else None,
+        has_customer_qr=has_customer_qr,
+        display_qr_url=url_for("display.qr_screen", token=order_display_token(order.id)) if has_payment_display else None,
     )
 
 

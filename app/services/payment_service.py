@@ -2,11 +2,12 @@
 
 Cash can be settled immediately, including a cash sale captured offline.
 
-UPI and Razorpay stay PENDING until a Razorpay signature checks out and the
-gateway confirms a captured payment for the same integer-paise amount. An
-offline UPI/Razorpay order is never marked PAID, even if a later request asks
-for it. The only way an offline order becomes PAID is an explicit cash
-settlement (the method on the books is then CASH).
+UPI stays PENDING until Razorpay confirms a captured payment for the same
+integer-paise amount. The customer screen prefers a single-use UPI QR. If QR
+creation is refused, that same pending payment falls back to a Razorpay order
+and Checkout. An offline UPI/Razorpay order is never marked PAID. The only way
+an offline order becomes PAID is an explicit cash settlement (the method on
+the books is then CASH).
 """
 
 import base64
@@ -34,6 +35,15 @@ logger = logging.getLogger("phoenix_broast.payments")
 
 class PaymentError(Exception):
     pass
+
+
+class _GatewayCallError(Exception):
+    """Razorpay HTTP failure. status and description are safe to log."""
+
+    def __init__(self, status: int | None, description: str):
+        self.status = status
+        self.description = (description or "razorpay_error")[:300]
+        super().__init__(self.description)
 
 
 def _mark_paid(order: Order, payment: Payment) -> None:
@@ -250,26 +260,14 @@ def _apply_webhook_event(payload: dict, event: PaymentEvent) -> None:
             event.payment = payment
         event.status = "IGNORED"
         return
+    if kind == "order.paid":
+        _apply_order_paid(payload, event)
+        return
     entity = (((payload.get("payload") or {}).get("payment") or {}).get("entity") or {})
-    rp_order_id = entity.get("order_id")
-    if not rp_order_id:
-        event.status = "IGNORED"
-        return
-    payment = db.session.scalar(select(Payment).where(Payment.razorpay_order_id == rp_order_id))
+    payment = _payment_for_gateway_order(str(entity.get("order_id") or ""), event)
     if payment is None:
-        event.status = "IGNORED"
         return
-    event.payment = payment
     order = payment.order
-    if order.source == Order.SOURCE_OFFLINE:
-        event.status = "IGNORED"
-        record_audit(
-            "payment_offline_ignored",
-            entity="order",
-            entity_id=order.id,
-            detail="Webhook did not mark an offline non-cash order paid.",
-        )
-        return
     if kind == "payment.failed":
         payment.status = Payment.STATUS_FAILED
         event.status = "PROCESSED"
@@ -285,6 +283,68 @@ def _apply_webhook_event(payload: dict, event: PaymentEvent) -> None:
     payment.gateway_event_id = event.gateway_event_id
     _mark_paid(order, payment)
     record_audit("payment_webhook", entity="order", entity_id=order.id, detail=order.order_number)
+
+
+def _apply_order_paid(payload: dict, event: PaymentEvent) -> None:
+    """Settle a fallback Razorpay order once the signed order.paid event matches."""
+    body = payload.get("payload") or {}
+    order_entity = ((body.get("order") or {}).get("entity") or {})
+    payment_entity = ((body.get("payment") or {}).get("entity") or {})
+    if not isinstance(order_entity, dict):
+        order_entity = {}
+    if not isinstance(payment_entity, dict):
+        payment_entity = {}
+    rp_order_id = str(order_entity.get("id") or payment_entity.get("order_id") or "")
+    payment = _payment_for_gateway_order(rp_order_id, event)
+    if payment is None:
+        return
+    amounts = [_exact_paise(value) for value in (order_entity.get("amount"), payment_entity.get("amount")) if value is not None]
+    currencies = [value for value in (order_entity.get("currency"), payment_entity.get("currency")) if value is not None]
+    mismatched = (
+        not amounts
+        or any(value is None or value != int(payment.amount_paise) for value in amounts)
+        or not currencies
+        or any(value != "INR" for value in currencies)
+    )
+    linked_order = str(payment_entity.get("order_id") or "")
+    if mismatched or (linked_order and linked_order != rp_order_id) or (order_entity.get("status") not in (None, "paid")):
+        if mismatched:
+            payment.status = Payment.STATUS_FAILED
+            event.status = "FAILED"
+        else:
+            event.status = "IGNORED"
+        return
+    if payment_entity.get("id"):
+        payment.razorpay_payment_id = str(payment_entity.get("id"))[:80]
+    payment.gateway_event_id = event.gateway_event_id
+    _mark_paid(payment.order, payment)
+    record_audit("payment_webhook", entity="order", entity_id=payment.order.id, detail=payment.order.order_number)
+
+
+def _payment_for_gateway_order(rp_order_id: str, event: PaymentEvent) -> Payment | None:
+    """Attach a signed order webhook to its pending payment. None means already finished."""
+    if not rp_order_id:
+        event.status = "IGNORED"
+        return None
+    payment = db.session.scalar(select(Payment).where(Payment.razorpay_order_id == rp_order_id))
+    if payment is None:
+        event.status = "IGNORED"
+        return None
+    event.payment = payment
+    order = payment.order
+    if order.source == Order.SOURCE_OFFLINE:
+        event.status = "IGNORED"
+        record_audit(
+            "payment_offline_ignored",
+            entity="order",
+            entity_id=order.id,
+            detail="Webhook did not mark an offline non-cash order paid.",
+        )
+        return None
+    if payment.status == Payment.STATUS_PAID and order.status == Order.STATUS_PAID:
+        event.status = "PROCESSED"
+        return None
+    return payment
 
 
 def _payment_for_qr(qr_id: str) -> Payment | None:
@@ -346,39 +406,97 @@ def _gateway_payment(order: Order) -> Payment | None:
     )
 
 
-def _try_create_gateway_order(payment: Payment) -> None:
-    if payment.order.source == Order.SOURCE_OFFLINE:
-        return
+def _exact_paise(value) -> int | None:
+    if isinstance(value, bool) or isinstance(value, float):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _log_gateway_failure(action: str, exc: _GatewayCallError) -> None:
+    # HTTP status and Razorpay's error.description only. Never keys or secrets.
+    logger.info(
+        "razorpay %s failed: status=%s description=%s",
+        action,
+        exc.status if exc.status is not None else "none",
+        exc.description,
+    )
+
+
+def _error_description(raw: bytes) -> str:
+    try:
+        data = json.loads(raw.decode("utf-8", errors="replace")[:4000])
+    except (UnicodeError, json.JSONDecodeError, TypeError):
+        return "unreadable_response"
+    if not isinstance(data, dict):
+        return "unreadable_response"
+    error = data.get("error")
+    if isinstance(error, dict):
+        description = error.get("description")
+        if isinstance(description, str) and description.strip():
+            return " ".join(description.split())[:300]
+        reason = error.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            return " ".join(reason.split())[:300]
+    return "razorpay_error"
+
+
+def _razorpay_post(path: str, payload: dict) -> dict:
     key_id = current_app.config.get("RAZORPAY_KEY_ID") or ""
     key_secret = current_app.config.get("RAZORPAY_KEY_SECRET") or ""
     if not key_id or not key_secret:
-        return
-    if int(payment.amount_paise) < 100:
-        return
-    body = json.dumps(
-        {
-            "amount": int(payment.amount_paise),
-            "currency": "INR",
-            "receipt": payment.order.order_number[:40],
-            "payment_capture": 1,
-        }
-    ).encode()
+        raise PaymentError("Razorpay is not configured. UPI checkout is unavailable; choose Cash or configure Razorpay.")
     token = base64.b64encode(f"{key_id}:{key_secret}".encode()).decode()
     request = urllib.request.Request(
-        "https://api.razorpay.com/v1/orders",
-        data=body,
+        f"https://api.razorpay.com{path}",
+        data=json.dumps(payload).encode(),
         headers={"Authorization": f"Basic {token}", "Content-Type": "application/json"},
         method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
+            status = int(getattr(response, "status", None) or response.getcode() or 200)
             data = json.loads(response.read().decode())
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        logger.info("razorpay order create failed: %s", exc.__class__.__name__)
-        return
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read()
+        except Exception:
+            raw = b""
+        raise _GatewayCallError(int(exc.code), _error_description(raw)) from None
+    except (urllib.error.URLError, TimeoutError, UnicodeDecodeError, json.JSONDecodeError):
+        raise _GatewayCallError(None, "request_failed") from None
+    if not isinstance(data, dict):
+        raise _GatewayCallError(status, "invalid_response")
+    return data
+
+
+def _fallback_razorpay_order(payment: Payment) -> None:
+    """Create a pending Razorpay order for the UPI amount when QR creation fails."""
+    upi_paise = int(payment.amount_paise)
+    try:
+        data = _razorpay_post(
+            "/v1/orders",
+            {
+                "amount": upi_paise,
+                "currency": "INR",
+                "receipt": payment.order.order_number[:40],
+                "payment_capture": 1,
+                "notes": {"order_code": payment.order.order_number},
+            },
+        )
+    except _GatewayCallError as exc:
+        _log_gateway_failure("order create", exc)
+        raise PaymentError("Razorpay could not start this UPI payment. Please retry or take cash.") from None
     order_id = str(data.get("id") or "")
-    if order_id:
-        payment.razorpay_order_id = order_id[:80]
+    if not order_id.startswith("order_"):
+        _log_gateway_failure("order create", _GatewayCallError(200, "missing_order_id"))
+        raise PaymentError("Razorpay could not start this UPI payment. Please retry or take cash.")
+    payment.razorpay_order_id = order_id[:80]
+    payment.status = Payment.STATUS_PENDING
+    payment.order.status = Order.STATUS_PENDING
+    _retire_active_qr_events()
 
 
 def _try_create_upi_qr(payment: Payment) -> None:
@@ -395,31 +513,38 @@ def _try_create_upi_qr(payment: Payment) -> None:
     key_secret = current_app.config.get("RAZORPAY_KEY_SECRET") or ""
     if not key_id or not key_secret:
         raise PaymentError("Razorpay is not configured. UPI QR checkout is unavailable; choose Cash or configure Razorpay.")
-    body = json.dumps({
-        "type": "upi_qr", "name": f"Phoenix {payment.order.order_number}"[:40],
-        "usage": "single_use", "fixed_amount": True,
-        "payment_amount": int(payment.amount_paise),
-        "close_by": int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp()),
-        "description": f"Order {payment.order.order_number}"[:255],
-        "notes": {"order_code": payment.order.order_number},
-    }).encode()
-    token = base64.b64encode(f"{key_id}:{key_secret}".encode()).decode()
-    request = urllib.request.Request(
-        "https://api.razorpay.com/v1/payments/qr_codes", data=body,
-        headers={"Authorization": f"Basic {token}", "Content-Type": "application/json"}, method="POST",
-    )
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            data = json.loads(response.read().decode())
-    except (urllib.error.URLError, TimeoutError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        logger.info("razorpay QR create failed: %s", exc.__class__.__name__)
-        raise PaymentError("Razorpay could not create the UPI QR. Please retry or take cash.") from exc
-    if not isinstance(data, dict):
-        raise PaymentError("Razorpay returned an invalid UPI QR response. Please retry or take cash.")
+        data = _razorpay_post("/v1/payments/qr_codes", {
+            "type": "upi_qr", "name": f"Phoenix {payment.order.order_number}"[:40],
+            "usage": "single_use", "fixed_amount": True,
+            "payment_amount": int(payment.amount_paise),
+            "close_by": int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp()),
+            "description": f"Order {payment.order.order_number}"[:255],
+            "notes": {"order_code": payment.order.order_number},
+        })
+    except _GatewayCallError as exc:
+        _log_gateway_failure("QR create", exc)
+        _fallback_razorpay_order(payment)
+        return
     qr_id = str(data.get("id") or "")
     if not qr_id or not (data.get("image_url") or data.get("qr_string")):
-        raise PaymentError("Razorpay did not return a usable UPI QR. Please retry or take cash.")
-    # The latest newly-created QR is the one mirrored to the shared customer display.
+        _log_gateway_failure("QR create", _GatewayCallError(200, "missing_qr_image"))
+        _fallback_razorpay_order(payment)
+        return
+    _retire_active_qr_events()
+    db.session.add(PaymentEvent(
+        payment=payment, event_type="upi_qr_created",
+        gateway_event_id=f"local-upi-qr-{payment.id}"[:128],
+        raw_payload=json.dumps({
+            "qr_code_id": qr_id, "image_url": data.get("image_url"),
+            "qr_string": data.get("qr_string"), "status": data.get("status"), "active": True,
+            "close_by": data.get("close_by"),
+        })[:20000], status="PROCESSED",
+    ))
+
+
+def _retire_active_qr_events() -> None:
+    """Keep the shared customer display pointed at the newest UPI payment."""
     for previous in db.session.scalars(select(PaymentEvent).where(
         PaymentEvent.event_type == "upi_qr_created"
     ).order_by(PaymentEvent.id.desc()).limit(100)).all():
@@ -430,15 +555,6 @@ def _try_create_upi_qr(payment: Payment) -> None:
         if previous_data.get("active"):
             previous_data["active"] = False
             previous.raw_payload = json.dumps(previous_data)[:20000]
-    db.session.add(PaymentEvent(
-        payment=payment, event_type="upi_qr_created",
-        gateway_event_id=f"local-upi-qr-{payment.id}"[:128],
-        raw_payload=json.dumps({
-            "qr_code_id": qr_id, "image_url": data.get("image_url"),
-            "qr_string": data.get("qr_string"), "status": data.get("status"), "active": True,
-            "close_by": data.get("close_by"),
-        })[:20000], status="PROCESSED",
-    ))
 
 
 def _fetch_gateway_payment(razorpay_payment_id: str) -> dict:

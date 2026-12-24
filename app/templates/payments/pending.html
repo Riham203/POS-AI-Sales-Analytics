@@ -9,7 +9,7 @@
     {% if order.source == "OFFLINE" %} · captured offline{% endif %}
   </p>
   {% if order.payment_method == "SPLIT" %}<p>Cash collected: {{ format_inr(cash_paid_paise) }} · UPI balance: {{ format_inr(upi_due_paise) }}</p>{% endif %}
-  {% if display_qr_url %}<p><a class="button-secondary" href="{{ display_qr_url }}" target="_blank" rel="noopener">Open customer QR display</a></p>{% endif %}
+  {% if display_qr_url %}<p><a class="button-secondary" href="{{ display_qr_url }}" target="_blank" rel="noopener">{% if has_customer_qr %}Open customer QR display{% else %}Open customer payment display{% endif %}</a></p>{% endif %}
   <p class="unpaid-banner">This order stays pending until Razorpay confirms the UPI payment.</p>
   <ul class="slip-lines">
     {% for line in order.items %}

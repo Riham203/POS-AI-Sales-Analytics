@@ -45,6 +45,18 @@ def _qr_for_payment(payment: Payment) -> dict | None:
         return None
 
 
+def _idle_payload() -> dict:
+    return {
+        "status": "idle",
+        "qr_image_url": None,
+        "qr_string": None,
+        "order_code": None,
+        "amount_paise": 0,
+        "razorpay_order_id": None,
+        "razorpay_key_id": None,
+    }
+
+
 def _display_state(order_id: int | None) -> dict:
     query = select(Payment).join(Order, Payment.order_id == Order.id).where(
         Payment.method == Payment.METHOD_UPI,
@@ -54,45 +66,102 @@ def _display_state(order_id: int | None) -> dict:
     payments = db.session.scalars(query.order_by(Payment.id.desc()).limit(30)).all()
     for payment in payments:
         qr = _qr_for_payment(payment)
-        if not qr:
+        if qr:
+            payload = _qr_payload(payment, qr, order_id)
+            if payload is not None:
+                return payload
             continue
-        order = payment.order
-        status = "pending"
-        if order.status == Order.STATUS_PAID or payment.status == Payment.STATUS_PAID:
-            status = "paid"
-            if order_id is None:
-                credited = db.session.scalar(select(PaymentEvent).where(
-                    PaymentEvent.payment_id == payment.id,
-                    PaymentEvent.event_type == "qr_code.credited",
-                ).order_by(PaymentEvent.id.desc()).limit(1))
-                if credited is None or (datetime.now(timezone.utc) - _as_utc(credited.created_at)).total_seconds() > 12:
-                    continue
-        elif order.status in (Order.STATUS_CANCELLED, Order.STATUS_REFUNDED) or payment.status in (Payment.STATUS_FAILED, Payment.STATUS_REFUNDED):
-            status = "closed"
-        elif order.status != Order.STATUS_PENDING or payment.status != Payment.STATUS_PENDING:
-            status = "closed"
-        elif _qr_is_expired(qr.get("close_by")):
-            status = "closed"
-        close_event = _qr_closed_event(payment, qr.get("qr_code_id"))
+        payload = _checkout_payload(payment, order_id)
+        if payload is not None:
+            return payload
+    return _idle_payload()
+
+
+def _qr_payload(payment: Payment, qr: dict, order_id: int | None) -> dict | None:
+    order = payment.order
+    status = "pending"
+    if order.status == Order.STATUS_PAID or payment.status == Payment.STATUS_PAID:
+        status = "paid"
+        if order_id is None:
+            credited = db.session.scalar(select(PaymentEvent).where(
+                PaymentEvent.payment_id == payment.id,
+                PaymentEvent.event_type == "qr_code.credited",
+            ).order_by(PaymentEvent.id.desc()).limit(1))
+            if credited is None or (datetime.now(timezone.utc) - _as_utc(credited.created_at)).total_seconds() > 12:
+                return None
+    elif order.status in (Order.STATUS_CANCELLED, Order.STATUS_REFUNDED) or payment.status in (Payment.STATUS_FAILED, Payment.STATUS_REFUNDED):
+        status = "closed"
+    elif order.status != Order.STATUS_PENDING or payment.status != Payment.STATUS_PENDING:
+        status = "closed"
+    elif _qr_is_expired(qr.get("close_by")):
+        status = "closed"
+    close_event = _qr_closed_event(payment, qr.get("qr_code_id"))
+    if close_event is not None:
+        status = "closed"
+    if status == "closed" and order_id is None:
         if close_event is not None:
-            status = "closed"
-        if status == "closed" and order_id is None:
-            if close_event is not None:
-                if (datetime.now(timezone.utc) - _as_utc(close_event.created_at)).total_seconds() > 12:
-                    continue
-            elif _qr_is_old_expiry(qr.get("close_by")):
-                continue
-            elif (datetime.now(timezone.utc) - _as_utc(order.created_at)).total_seconds() > 12:
-                continue
-        return {
-            "status": status,
-            "qr_image_url": qr.get("image_url"),
-            "qr_string": qr.get("qr_string"),
-            "order_code": order.order_number,
-            # For split tender this is the remaining UPI payment component, never the full order total.
-            "amount_paise": int(payment.amount_paise or 0),
-        }
-    return {"status": "idle", "qr_image_url": None, "qr_string": None, "order_code": None, "amount_paise": 0}
+            if (datetime.now(timezone.utc) - _as_utc(close_event.created_at)).total_seconds() > 12:
+                return None
+        elif _qr_is_old_expiry(qr.get("close_by")):
+            return None
+        elif (datetime.now(timezone.utc) - _as_utc(order.created_at)).total_seconds() > 12:
+            return None
+    return {
+        "status": status,
+        "qr_image_url": qr.get("image_url"),
+        "qr_string": qr.get("qr_string"),
+        "order_code": order.order_number,
+        # For split tender this is the remaining UPI payment component, never the full order total.
+        "amount_paise": int(payment.amount_paise or 0),
+        "razorpay_order_id": None,
+        "razorpay_key_id": None,
+    }
+
+
+def _checkout_payload(payment: Payment, order_id: int | None) -> dict | None:
+    """Customer display for a pending Razorpay order created after QR creation failed."""
+    if not payment.razorpay_order_id:
+        return None
+    order = payment.order
+    status = "pending"
+    if order.status == Order.STATUS_PAID or payment.status == Payment.STATUS_PAID:
+        status = "paid"
+        if order_id is None and not _recent_event(payment, ("payment.captured", "order.paid")):
+            return None
+    elif order.status in (Order.STATUS_CANCELLED, Order.STATUS_REFUNDED) or payment.status in (Payment.STATUS_FAILED, Payment.STATUS_REFUNDED):
+        status = "closed"
+        if order_id is None and not _recent_event(payment, ("payment.failed",)) and _age_seconds(order.created_at) > 12:
+            return None
+    elif order.status != Order.STATUS_PENDING or payment.status != Payment.STATUS_PENDING:
+        status = "closed"
+        if order_id is None and _age_seconds(order.created_at) > 12:
+            return None
+    public_key = (current_app.config.get("RAZORPAY_KEY_ID") or "").strip()
+    if not public_key.startswith("rzp_"):
+        public_key = ""
+    return {
+        "status": status,
+        "qr_image_url": None,
+        "qr_string": None,
+        "order_code": order.order_number,
+        "amount_paise": int(payment.amount_paise or 0),
+        "razorpay_order_id": payment.razorpay_order_id if status == "pending" else None,
+        "razorpay_key_id": public_key if status == "pending" and public_key else None,
+    }
+
+
+def _recent_event(payment: Payment, kinds: tuple[str, ...], seconds: int = 12) -> bool:
+    row = db.session.scalar(select(PaymentEvent).where(
+        PaymentEvent.payment_id == payment.id,
+        PaymentEvent.event_type.in_(kinds),
+    ).order_by(PaymentEvent.id.desc()).limit(1))
+    if row is None:
+        return False
+    return _age_seconds(row.created_at) <= seconds
+
+
+def _age_seconds(value) -> float:
+    return (datetime.now(timezone.utc) - _as_utc(value)).total_seconds()
 
 
 def _qr_closed_event(payment: Payment, qr_id: str | None) -> PaymentEvent | None:
@@ -146,7 +215,7 @@ def qr_status():
     if token:
         order_id = _token_order_id(token)
         if order_id is None:
-            response = jsonify(status="idle", qr_image_url=None, qr_string=None, order_code=None, amount_paise=0)
+            response = jsonify(_idle_payload())
             response.headers["Cache-Control"] = "no-store"
             return response
     else:

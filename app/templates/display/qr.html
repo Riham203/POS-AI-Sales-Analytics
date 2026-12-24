@@ -18,6 +18,8 @@
     .qr-wrap { display: grid; place-items: center; min-height: 230px; margin: 1.25rem auto; padding: .8rem; background: #fff; border-radius: 1rem; }
     .qr-wrap img { width: min(100%, 290px); max-height: 290px; object-fit: contain; }
     .qr-string { max-width: 100%; overflow-wrap: anywhere; color: #38352d; font-size: .76rem; }
+    .pay-link { display: inline-flex; align-items: center; justify-content: center; min-height: 3.1rem; margin: .4rem 0 0; padding: .85rem 1.3rem; border-radius: 999px; background: #D4AF37; color: #14120c; font-weight: 800; text-decoration: none; }
+    .reference { margin: .85rem 0 0; color: #c7c2b4; font-size: .92rem; overflow-wrap: anywhere; }
     .state { min-height: 1.6rem; font-weight: 750; }
     .state.paid { color: #4ade80; font-size: 1.35rem; }
     .state.closed { color: #fbbf24; }
@@ -32,8 +34,11 @@
     <div class="amount" id="amount" hidden></div>
     <div class="code" id="code"></div>
     <div class="qr-wrap" id="qr-wrap" hidden><img id="qr-image" alt="Razorpay UPI payment QR code"><div id="qr-string" class="qr-string" hidden></div></div>
+    <a class="pay-link" id="checkout-link" href="#pay" hidden>Pay with UPI</a>
+    <p class="reference" id="reference" hidden></p>
     <div class="state" id="state">Waiting for an order…</div>
   </main>
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
   <script>
     const endpoint = {{ api_url|tojson }};
     const heading = document.getElementById("heading");
@@ -43,13 +48,16 @@
     const wrap = document.getElementById("qr-wrap");
     const image = document.getElementById("qr-image");
     const qrString = document.getElementById("qr-string");
+    const checkout = document.getElementById("checkout-link");
+    const reference = document.getElementById("reference");
     const state = document.getElementById("state");
     let ignoredTerminalCode = "";
     let clearTimer = null;
     function money(paise) { return "₹" + (Math.max(0, Number(paise) || 0) / 100).toFixed(2); }
     function showIdle() {
-      heading.textContent = "Ready for payment"; hint.textContent = "Your cashier will display the next payment QR here.";
+      heading.textContent = "Ready for payment"; hint.textContent = "Your cashier will display the next payment here.";
       amount.hidden = true; code.textContent = ""; wrap.hidden = true; image.removeAttribute("src"); qrString.hidden = true;
+      checkout.hidden = true; reference.hidden = true; reference.textContent = "";
       state.className = "state"; state.textContent = "Waiting for an order…";
     }
     async function refresh() {
@@ -59,24 +67,53 @@
         const data = await response.json();
         if ((data.status === "paid" || data.status === "closed") && data.order_code === ignoredTerminalCode) { showIdle(); return; }
         if (data.status === "idle") { showIdle(); return; }
-        heading.textContent = data.status === "paid" ? "Payment received" : data.status === "closed" ? "Payment closed" : "Scan to pay";
-        hint.textContent = data.status === "paid" ? "Thank you. Your payment is confirmed." : data.status === "closed" ? "This payment is no longer active." : "Use any supported UPI app to complete your payment.";
+        const hasQr = data.status === "pending" && (data.qr_image_url || data.qr_string);
+        const hasCheckout = data.status === "pending" && !hasQr && !!data.razorpay_order_id;
+        heading.textContent = data.status === "paid" ? "Payment received" : data.status === "closed" ? "Payment closed" : hasCheckout ? "Pay with UPI" : "Scan to pay";
+        hint.textContent = data.status === "paid" ? "Thank you. Your payment is confirmed." : data.status === "closed" ? "This payment is no longer active." : hasCheckout ? "Open Razorpay Checkout and pay with any UPI app." : "Use any supported UPI app to complete your payment.";
         code.textContent = data.order_code ? "Order " + data.order_code : "";
         amount.textContent = money(data.amount_paise); amount.hidden = data.status === "closed";
         state.className = "state" + (data.status === "paid" ? " paid" : data.status === "closed" ? " closed" : "");
-        state.textContent = data.status === "paid" ? "PAID" : data.status === "closed" ? "Closed" : "Pending UPI payment";
-        const hasQr = data.status === "pending" && (data.qr_image_url || data.qr_string);
+        state.textContent = data.status === "paid" ? "PAID" : data.status === "closed" ? "Closed" : hasCheckout ? "Pending UPI checkout" : "Pending UPI payment";
         wrap.hidden = !hasQr;
         image.hidden = !data.qr_image_url;
         if (data.qr_image_url && image.src !== data.qr_image_url) image.src = data.qr_image_url;
+        if (!hasQr) image.removeAttribute("src");
         qrString.hidden = !(!data.qr_image_url && data.qr_string);
         qrString.textContent = data.qr_string || "";
+        checkout.hidden = !(hasCheckout && data.razorpay_key_id);
+        checkout.dataset.key = data.razorpay_key_id || "";
+        checkout.dataset.amount = String(data.amount_paise || 0);
+        checkout.dataset.orderId = data.razorpay_order_id || "";
+        checkout.dataset.orderCode = data.order_code || "";
+        reference.hidden = !hasCheckout;
+        reference.textContent = hasCheckout ? "Razorpay order " + data.razorpay_order_id : "";
         if ((data.status === "paid" || data.status === "closed") && !clearTimer) {
           ignoredTerminalCode = data.order_code || "";
           clearTimer = setTimeout(() => { showIdle(); clearTimer = null; }, 3500);
         }
       } catch (_error) { state.textContent = "Waiting for payment updates…"; }
     }
+    checkout.addEventListener("click", function (event) {
+      event.preventDefault();
+      if (!window.Razorpay || !checkout.dataset.key || !checkout.dataset.orderId) {
+        state.textContent = "Checkout could not open. Use the order reference at the counter.";
+        return;
+      }
+      const payment = new Razorpay({
+        key: checkout.dataset.key,
+        amount: Number(checkout.dataset.amount),
+        currency: "INR",
+        name: "Phoenix Broast",
+        description: checkout.dataset.orderCode ? "Order " + checkout.dataset.orderCode : "UPI payment",
+        order_id: checkout.dataset.orderId,
+        handler: function () {
+          state.textContent = "Confirming payment…";
+          refresh();
+        }
+      });
+      payment.open();
+    });
     refresh(); setInterval(refresh, 2500);
   </script>
 </body>
