@@ -56,7 +56,7 @@
     function money(paise) { return "₹" + (Math.max(0, Number(paise) || 0) / 100).toFixed(2); }
     function showIdle() {
       heading.textContent = "Ready for payment"; hint.textContent = "Your cashier will display the next payment here.";
-      amount.hidden = true; code.textContent = ""; wrap.hidden = true; image.removeAttribute("src"); qrString.hidden = true;
+      amount.hidden = true; code.textContent = ""; wrap.hidden = true; image.removeAttribute("src"); image.dataset.payload = ""; qrString.hidden = true;
       checkout.hidden = true; reference.hidden = true; reference.textContent = "";
       state.className = "state"; state.textContent = "Waiting for an order…";
     }
@@ -69,8 +69,8 @@
         if (data.status === "idle") { showIdle(); return; }
         const hasImage = data.status === "pending" && /^(https?:|data:image\/)/.test(data.qr_image_url || "");
         const hasCheckout = data.status === "pending" && !!data.razorpay_order_id && !!data.razorpay_key_id;
-        heading.textContent = data.status === "paid" ? "Payment received" : data.status === "closed" ? "Payment closed" : hasCheckout && !hasImage ? "Pay with Razorpay" : "Scan to pay";
-        hint.textContent = data.status === "paid" ? "Thank you. Your payment is confirmed." : data.status === "closed" ? "This payment is no longer active." : hasCheckout && !hasImage ? "Scan to open this payment page, then use Razorpay Checkout." : "Use any supported UPI app to complete your payment.";
+        heading.textContent = data.status === "paid" ? "Paid · Receipt ready" : data.status === "closed" ? "Payment closed" : hasCheckout && !hasImage ? "Pay with Razorpay" : "Scan to pay";
+        hint.textContent = data.status === "paid" ? "Payment confirmed. The cashier can now open your receipt." : data.status === "closed" ? "This payment is no longer active." : hasCheckout && !hasImage ? "Scan to open this payment page, then use Razorpay Checkout." : "Use any supported UPI app to complete your payment.";
         code.textContent = data.order_code ? "Order " + data.order_code : "";
         amount.textContent = money(data.amount_paise); amount.hidden = data.status === "closed";
         state.className = "state" + (data.status === "paid" ? " paid" : data.status === "closed" ? " closed" : "");
@@ -92,10 +92,6 @@
         checkout.dataset.orderCode = data.order_code || "";
         reference.hidden = !hasCheckout;
         reference.textContent = hasCheckout ? "Order " + (data.order_code || "") + " · " + data.razorpay_order_id : "";
-        if (data.status === "paid" && data.receipt_url && !clearTimer) {
-          clearTimer = setTimeout(() => { window.location.assign(data.receipt_url); }, 900);
-          return;
-        }
         if ((data.status === "paid" || data.status === "closed") && !clearTimer) {
           ignoredTerminalCode = data.order_code || "";
           clearTimer = setTimeout(() => { showIdle(); clearTimer = null; }, 3500);
@@ -125,7 +121,7 @@
       event.preventDefault();
       openCheckout();
     });
-    refresh(); setInterval(refresh, 2500);
+    refresh(); setInterval(refresh, 3000);
   </script>
 </body>
 </html>

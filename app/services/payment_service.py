@@ -993,6 +993,8 @@ def _try_create_upi_qr(payment: Payment) -> None:
         gateway_event_id=f"local-upi-qr-{payment.id}"[:128],
         raw_payload=json.dumps({
             "qr_code_id": qr_id,
+            "order_code": payment.order.order_number,
+            "reference_id": payment.order.order_number,
             "image_url": image_url,
             "image_content": image_content,
             "status": data.get("status"),

@@ -250,6 +250,9 @@ button.status-toggle.is-active { background: #D4AF37 !important; border-color: #
 .locations-heading .button-primary { white-space: nowrap; }
 .location-card { padding: .85rem 1rem; }
 .orders-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.manual-fallback { margin-top: 1rem; padding: .75rem .9rem; border: 1px solid #27272A; border-radius: .75rem; background: #111114; }
+.manual-fallback > summary { color: var(--muted); cursor: pointer; font-size: .84rem; font-weight: 650; }
+.manual-fallback[open] > summary { color: var(--gold); margin-bottom: .75rem; }
 .orders-heading > a { text-decoration: none; white-space: nowrap; }
 .orders-filter-panel { margin-bottom: 1rem; }
 .orders-filters { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)) auto; align-items: end; gap: .7rem; }

@@ -60,11 +60,14 @@ def _idle_payload() -> dict:
 
 
 def _display_state(order_id: int | None) -> dict:
+    # Never select a global/latest payment: public display data is always tied
+    # to the short-lived signed order token.
+    if order_id is None:
+        return _idle_payload()
     query = select(Payment).join(Order, Payment.order_id == Order.id).where(
         Payment.method == Payment.METHOD_UPI,
+        Order.id == order_id,
     )
-    if order_id is not None:
-        query = query.where(Order.id == order_id)
     payments = db.session.scalars(query.order_by(Payment.id.desc()).limit(30)).all()
     for payment in payments:
         reconcile_order_settlement(payment.order)
@@ -246,7 +249,14 @@ def _as_utc(value):
 @bp.route("/display/qr/<token>")
 def qr_screen(token: str | None = None):
     scoped_token = token or request.args.get("token")
-    return render_template("display/qr.html", api_url=("/api/display/qr" + ("?token=" + scoped_token if scoped_token else "")))
+    response = current_app.make_response(render_template(
+        "display/qr.html",
+        api_url=("/api/display/qr" + ("?token=" + scoped_token if scoped_token else "")),
+    ))
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    return response
 
 
 @bp.route("/api/display/qr")
@@ -256,10 +266,19 @@ def qr_status():
         order_id = _token_order_id(token)
         if order_id is None:
             response = jsonify(_idle_payload())
-            response.headers["Cache-Control"] = "no-store"
+            _no_store(response)
             return response
     else:
-        order_id = None
+        response = jsonify(_idle_payload())
+        _no_store(response)
+        return response
     response = jsonify(_display_state(order_id))
-    response.headers["Cache-Control"] = "no-store"
+    _no_store(response)
+    return response
+
+
+def _no_store(response):
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
     return response

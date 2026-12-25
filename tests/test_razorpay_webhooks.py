@@ -9,6 +9,7 @@ from app.extensions import db
 from app.models.order import Order
 from app.models.payment import Payment, PaymentEvent
 from app.models.user import User
+from app.routes.display import order_display_token
 from app.services.payment_service import handle_webhook, verify_razorpay_payment_for_order
 
 
@@ -52,7 +53,9 @@ class RazorpayWebhookTests(unittest.TestCase):
         db.session.add(PaymentEvent(
             payment=self.payment, event_type="upi_qr_created",
             gateway_event_id="local-upi-qr-test",
-            raw_payload=json.dumps({"qr_code_id": "qr_test_123", "active": True}),
+            raw_payload=json.dumps({"qr_code_id": "qr_test_123", "order_code": self.order.order_number,
+                                    "reference_id": self.order.order_number,
+                                    "image_url": "https://example.test/qr-one.png", "active": True}),
             status="PROCESSED",
         ))
         db.session.commit()
@@ -134,6 +137,60 @@ class RazorpayWebhookTests(unittest.TestCase):
         unlocked = self.client.get(f"/receipts/{self.order.id}")
         self.assertEqual(unlocked.status_code, 200)
         self.assertIn(b"PB-20261225-74A4", unlocked.data)
+
+    def test_scoped_display_hides_qr_after_paid_and_disables_caching(self):
+        token = order_display_token(self.order.id)
+        url = f"/api/display/qr?token={token}"
+        pending = self.client.get(url)
+        self.assertEqual(pending.status_code, 200)
+        self.assertIn("no-store", pending.headers.get("Cache-Control", ""))
+        self.assertEqual(pending.get_json()["order_code"], self.order.order_number)
+        self.assertEqual(pending.get_json()["qr_image_url"], "https://example.test/qr-one.png")
+
+        self._post_signed(self._qr_credited())
+        paid = self.client.get(url)
+        self.assertEqual(paid.status_code, 200)
+        self.assertEqual(paid.get_json()["status"], "paid")
+        self.assertIsNone(paid.get_json()["qr_image_url"])
+        self.assertIsNone(paid.get_json()["qr_string"])
+        page = self.client.get(f"/display/qr/{token}")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("no-store", page.headers.get("Cache-Control", ""))
+        self.assertNotIn(b"window.location.assign(data.receipt_url)", page.data)
+
+    def test_display_is_order_scoped_and_unscoped_request_is_idle(self):
+        second_order = Order(
+            order_number="PB-20261225-SECOND", idempotency_key="second-order-key",
+            cashier_id=self.staff.id, source=Order.SOURCE_ONLINE,
+            status=Order.STATUS_PENDING, payment_method="UPI", total_paise=9000,
+        )
+        second_payment = Payment(
+            order=second_order, amount_paise=9000, method=Payment.METHOD_UPI,
+            status=Payment.STATUS_PENDING,
+        )
+        db.session.add_all([second_order, second_payment])
+        db.session.flush()
+        db.session.add(PaymentEvent(
+            payment=second_payment, event_type="upi_qr_created",
+            gateway_event_id="local-upi-qr-second",
+            raw_payload=json.dumps({
+                "qr_code_id": "qr_test_second", "order_code": second_order.order_number,
+                "reference_id": second_order.order_number,
+                "image_url": "https://example.test/qr-two.png", "active": True,
+            }), status="PROCESSED",
+        ))
+        db.session.commit()
+        first_token = order_display_token(self.order.id)
+        second_token = order_display_token(second_order.id)
+        first = self.client.get(f"/api/display/qr?token={first_token}").get_json()
+        second = self.client.get(f"/api/display/qr?token={second_token}").get_json()
+        unscoped = self.client.get("/api/display/qr").get_json()
+        self.assertEqual(first["order_code"], self.order.order_number)
+        self.assertEqual(first["qr_image_url"], "https://example.test/qr-one.png")
+        self.assertEqual(second["order_code"], second_order.order_number)
+        self.assertEqual(second["qr_image_url"], "https://example.test/qr-two.png")
+        self.assertEqual(unscoped["status"], "idle")
+        self.assertIsNone(unscoped["qr_image_url"])
 
     def test_payment_captured_and_order_paid_events_are_supported(self):
         captured = {
