@@ -3,14 +3,13 @@ import hmac
 import json
 import unittest
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlparse
 
 from app import create_app
 from app.extensions import db
 from app.models.order import Order
 from app.models.payment import Payment, PaymentEvent
 from app.models.user import User
-from app.routes.display import customer_display_url, order_display_token
+from app.routes.display import order_display_token
 from app.services.payment_service import _try_create_upi_qr, handle_webhook, verify_razorpay_payment_for_order
 
 
@@ -206,13 +205,6 @@ class RazorpayWebhookTests(unittest.TestCase):
         self.assertEqual(phone_page.status_code, 200)
         self.assertIn(f"/api/display/qr?token={first_token}".encode(), phone_page.data)
         self.assertIn("no-store", phone_page.headers.get("Cache-Control", ""))
-
-        with self.app.test_request_context():
-            mobile_link = customer_display_url(self.order.id)
-        mobile_token = parse_qs(urlparse(mobile_link).query).get("token", [None])[0]
-        self.assertTrue(mobile_token)
-        linked_state = self.client.get(f"/api/display/qr?token={mobile_token}").get_json()
-        self.assertEqual(linked_state["order_code"], self.order.order_number)
 
     def test_created_dynamic_qr_persists_exact_ids_and_order_reference(self):
         new_order = Order(

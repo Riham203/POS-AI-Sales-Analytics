@@ -14,7 +14,7 @@ from app.services.payment_service import (
     PaymentError, handle_cashfree_webhook, handle_webhook, reconcile_order_settlement,
     settle_as_cash, verify_checkout, verify_razorpay_payment_for_order,
 )
-from app.routes.display import customer_display_url, order_display_token
+from app.routes.display import order_display_token
 from app.utils.decorators import role_required, wants_json
 
 bp = Blueprint("payments", __name__)
@@ -60,7 +60,6 @@ def pending(order_id: int):
         for payment in pending_upi
     )
     has_payment_display = has_customer_qr or any(payment.razorpay_order_id for payment in pending_upi)
-    display_token = order_display_token(order.id)
     return render_template(
         "payments/pending.html",
         order=order,
@@ -69,10 +68,8 @@ def pending(order_id: int):
         upi_due_paise=upi_due_paise,
         razorpay_key=current_app_key(),
         has_customer_qr=has_customer_qr,
-        # Use the query-token form explicitly: it is easy to share/open on a
-        # phone and qr_screen forwards this same token to its status poller.
-        display_qr_url=customer_display_url(order.id, display_token) if has_payment_display else None,
-        display_status_url=url_for("display.qr_status", token=display_token) if order.source != Order.SOURCE_OFFLINE else None,
+        display_qr_url=url_for("display.qr_screen", token=order_display_token(order.id)) if has_payment_display else None,
+        display_status_url=url_for("display.qr_status", token=order_display_token(order.id)) if order.source != Order.SOURCE_OFFLINE else None,
     )
 
 
