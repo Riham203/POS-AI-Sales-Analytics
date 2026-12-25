@@ -10,7 +10,7 @@ from app.extensions import csrf, db
 from app.models.order import Order
 from app.models.payment import Payment
 from app.models.user import User
-from app.services.payment_service import PaymentError, handle_webhook, settle_as_cash, verify_checkout
+from app.services.payment_service import PaymentError, handle_cashfree_webhook, handle_webhook, settle_as_cash, verify_checkout
 from app.routes.display import order_display_token
 from app.utils.decorators import role_required, wants_json
 
@@ -124,6 +124,30 @@ def razorpay_webhook():
     raw = request.get_data(cache=False, as_text=False) or b""
     status, code = handle_webhook(raw, request.headers.get("X-Razorpay-Signature"))
     return jsonify(status=status), code
+
+
+@bp.route("/webhooks/cashfree", methods=["POST"], strict_slashes=True)
+@csrf.exempt
+def cashfree_webhook():
+    """Raw-body Cashfree endpoint: no auth redirect, CSRF page, or slash redirect."""
+    raw = request.get_data(cache=False, as_text=False) or b""
+    timestamp = request.headers.get("x-webhook-timestamp", "")
+    signature = request.headers.get("x-webhook-signature", "")
+    # Log diagnostic metadata without exposing the signature or any secret.
+    from flask import current_app
+    current_app.logger.info(
+        "cashfree webhook received content_type=%s user_agent=%s timestamp_present=%s signature_present=%s body_bytes=%s",
+        request.headers.get("Content-Type", "")[:100],
+        request.headers.get("User-Agent", "")[:180],
+        bool(timestamp), bool(signature), len(raw),
+    )
+    status = handle_cashfree_webhook(raw, timestamp, signature)
+    current_app.logger.info("cashfree webhook result=%s", status)
+    # Cashfree's Test action expects an immediate 2xx. Invalid or sample events
+    # are acknowledged but never mutate payment records.
+    response = jsonify(status=status)
+    response.headers["Cache-Control"] = "no-store"
+    return response, 200
 
 
 def request_json(key: str):

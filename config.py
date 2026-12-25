@@ -88,6 +88,10 @@ class Config:
     RAZORPAY_KEY_SECRET = os.environ.get("RAZORPAY_KEY_SECRET", "")
     RAZORPAY_WEBHOOK_SECRET = os.environ.get("RAZORPAY_WEBHOOK_SECRET", "")
 
+    # Cashfree webhook verification. CASHFREE_SECRET_KEY is an explicit fallback.
+    CASHFREE_WEBHOOK_SECRET = os.environ.get("CASHFREE_WEBHOOK_SECRET", "")
+    CASHFREE_SECRET_KEY = os.environ.get("CASHFREE_SECRET_KEY", "")
+
     # --- Gemini AI analytics (read-only) ---
     GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
     GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")

@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Payment pending · Phoenix Broast{% endblock %}
+{% block content %}
+<section class="panel narrow payment-locked">
+  <span class="eyebrow">Receipt locked</span>
+  <h1>Payment still due</h1>
+  <p class="lede">Order {{ order.order_number }} is waiting for the full UPI amount to clear.</p>
+  <div class="payment-lock-summary">
+    <p><span>Expected UPI</span><strong>{{ format_inr(expected_upi_paise) }}</strong></p>
+    <p><span>Paid so far</span><strong>{{ format_inr(paid_paise) }}</strong></p>
+    <p class="remaining-due"><span>Remaining due</span><strong>{{ format_inr(remaining_due) }}</strong></p>
+  </div>
+  <a class="button-secondary" href="{{ url_for('payments.pending', order_id=order.id) }}">Back to payment</a>
+</section>
+{% endblock %}

@@ -1,6 +1,6 @@
 """80mm customer and kitchen slips."""
 
-from flask import Blueprint, flash, redirect, render_template, request, url_for
+from flask import Blueprint, flash, jsonify, redirect, render_template, request, url_for
 from flask_login import current_user
 
 from app.extensions import db
@@ -8,8 +8,9 @@ from app.models.order import Order
 from app.models.payment import Payment
 from app.models.receipt import ReceiptPrintJob
 from app.models.user import User
+from app.services.payment_service import cashfree_paid_paise
 from app.services.receipt_service import job_for, mark_printed, mark_reprint
-from app.utils.decorators import role_required
+from app.utils.decorators import role_required, wants_json
 
 bp = Blueprint("receipts", __name__)
 
@@ -54,6 +55,31 @@ def _render(order: Order, kind: str):
     )
 
 
+def _payment_lock_response(order: Order):
+    """Keep receipts closed until the expected UPI balance is fully settled."""
+    if order.status == Order.STATUS_PAID:
+        return None
+    upi_payments = [payment for payment in order.payments if payment.method == Payment.METHOD_UPI]
+    expected_upi_paise = sum(int(payment.amount_paise or 0) for payment in upi_payments)
+    paid_paise = sum(cashfree_paid_paise(payment) for payment in upi_payments)
+    if expected_upi_paise <= 0:
+        expected_upi_paise = int(order.total_paise or 0)
+    remaining_due = max(expected_upi_paise - paid_paise, 0)
+    if paid_paise >= expected_upi_paise:
+        return None
+    if wants_json():
+        return jsonify(
+            status="locked", order_code=order.order_number,
+            expected_upi_paise=expected_upi_paise, paid_paise=paid_paise,
+            remaining_due=remaining_due,
+        ), 402
+    return render_template(
+        "receipts/locked.html", order=order,
+        expected_upi_paise=expected_upi_paise, paid_paise=paid_paise,
+        remaining_due=remaining_due,
+    ), 402
+
+
 @bp.route("/receipts/<int:order_id>")
 @role_required(*_STAFF)
 def customer(order_id: int):
@@ -61,6 +87,9 @@ def customer(order_id: int):
     if order is None:
         flash("That receipt is not available.", "warning")
         return redirect(url_for("cashier.pos"))
+    locked = _payment_lock_response(order)
+    if locked is not None:
+        return locked
     return _render(order, ReceiptPrintJob.KIND_CUSTOMER)
 
 
@@ -71,6 +100,9 @@ def kitchen(order_id: int):
     if order is None:
         flash("That ticket is not available.", "warning")
         return redirect(url_for("cashier.pos"))
+    locked = _payment_lock_response(order)
+    if locked is not None:
+        return locked
     return _render(order, ReceiptPrintJob.KIND_KITCHEN)
 
 

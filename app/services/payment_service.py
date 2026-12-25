@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone, timedelta
+from decimal import Decimal, InvalidOperation
 
 from flask import current_app
 from sqlalchemy import select
@@ -243,6 +244,138 @@ def handle_webhook(raw: bytes, signature_header: str | None) -> tuple[str, int]:
         db.session.commit()
         return "ignored", 200
     return "ok", 200
+
+
+def handle_cashfree_webhook(raw: bytes, timestamp: str, signature_header: str) -> str:
+    """Verify and apply Cashfree payment notifications from the untouched request bytes.
+
+    Every request is safe to acknowledge at the HTTP layer; invalid signatures
+    and non-payment test payloads are logged by the route but never persisted as
+    payment credits. Cashfree's signature is base64(HMAC-SHA256(secret,
+    timestamp + raw_body)).
+    """
+    secret = (current_app.config.get("CASHFREE_WEBHOOK_SECRET") or "").strip()
+    if not secret:
+        secret = (current_app.config.get("CASHFREE_SECRET_KEY") or "").strip()
+    timestamp = str(timestamp or "")
+    signature = str(signature_header or "").strip()
+    if not secret or not timestamp or not signature:
+        return "rejected_signature"
+    expected = base64.b64encode(
+        hmac.new(secret.encode(), timestamp.encode() + (raw if isinstance(raw, bytes) else b""), hashlib.sha256).digest()
+    ).decode("ascii")
+    if not hmac.compare_digest(expected, signature):
+        return "rejected_signature"
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "ignored_invalid_json"
+    if not isinstance(payload, dict):
+        return "ignored_invalid_payload"
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    payment_data = data.get("payment") if isinstance(data.get("payment"), dict) else {}
+    order_data = data.get("order") if isinstance(data.get("order"), dict) else {}
+    cf_payment_id = str(
+        payment_data.get("cf_payment_id") or payment_data.get("payment_id")
+        or payload.get("event_id") or payload.get("id") or ""
+    ).strip()
+    if not cf_payment_id:
+        return "ignored_test_or_missing_payment_id"
+    event_id = ("cashfree:" + cf_payment_id)[:128]
+    if db.session.scalar(select(PaymentEvent.id).where(PaymentEvent.gateway_event_id == event_id)):
+        return "duplicate"
+
+    event_kind = str(payload.get("type") or payload.get("event") or "PAYMENT_WEBHOOK").upper()
+    payment_status = str(payment_data.get("payment_status") or payment_data.get("status") or "").upper()
+    payment = _cashfree_match_payment(order_data, payment_data)
+    if payment is None:
+        return "ignored_unmatched_payment"
+    if payment.method != Payment.METHOD_UPI or payment.order.source != Order.SOURCE_ONLINE:
+        return "ignored_not_online_upi"
+    if payment_status != "SUCCESS" or "SUCCESS" not in event_kind:
+        return "ignored_non_success"
+    amount_paise = _cashfree_amount_paise(payment_data.get("payment_amount"))
+    currency = str(payment_data.get("payment_currency") or payment_data.get("currency") or "INR").upper()
+    if amount_paise is None or amount_paise <= 0 or currency != "INR":
+        return "ignored_invalid_amount"
+
+    event = PaymentEvent(
+        payment=payment,
+        event_type="cashfree.payment_success",
+        gateway_event_id=event_id,
+        # Store the signed payload and the validated integer-paise amount used
+        # by the receipt gate. No schema field or migration is necessary.
+        raw_payload=json.dumps({"cashfree_payload": payload, "paid_paise": amount_paise}, separators=(",", ":"))[:20000],
+        status="PROCESSED",
+    )
+    db.session.add(event)
+    try:
+        db.session.flush()
+        paid_paise = cashfree_paid_paise(payment)
+        expected_upi_paise = int(payment.amount_paise or 0)
+        if paid_paise >= expected_upi_paise:
+            if payment.status != Payment.STATUS_PAID:
+                payment.gateway_event_id = event_id
+                _mark_paid(payment.order, payment)
+        else:
+            event.status = "PROCESSED"
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return "duplicate"
+    except Exception:
+        db.session.rollback()
+        logger.exception("cashfree webhook update failed")
+        return "processing_error"
+    return "paid" if paid_paise >= expected_upi_paise else "partial"
+
+
+def _cashfree_match_payment(order_data: dict, payment_data: dict) -> Payment | None:
+    notes = order_data.get("order_tags") if isinstance(order_data.get("order_tags"), dict) else {}
+    code = str(
+        notes.get("order_code") or notes.get("phoenix_order_code")
+        or order_data.get("order_id") or payment_data.get("order_id") or ""
+    ).strip()[:32]
+    if not code:
+        return None
+    order = db.session.scalar(select(Order).where(Order.order_number == code))
+    if order is None:
+        return None
+    return db.session.scalar(
+        select(Payment).where(
+            Payment.order_id == order.id,
+            Payment.method == Payment.METHOD_UPI,
+        ).order_by(Payment.id.desc()).with_for_update()
+    )
+
+
+def _cashfree_amount_paise(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        amount = Decimal(str(value)) * 100
+        if not amount.is_finite() or amount != amount.to_integral_value():
+            return None
+        return int(amount)
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
+def cashfree_paid_paise(payment: Payment) -> int:
+    """Sum unique, verified Cashfree success callbacks for this UPI ledger row."""
+    rows = db.session.scalars(select(PaymentEvent).where(
+        PaymentEvent.payment_id == payment.id,
+        PaymentEvent.event_type == "cashfree.payment_success",
+    )).all()
+    total = 0
+    for row in rows:
+        try:
+            amount = json.loads(row.raw_payload or "{}").get("paid_paise", 0)
+            if isinstance(amount, int) and not isinstance(amount, bool) and amount > 0:
+                total += amount
+        except (TypeError, json.JSONDecodeError):
+            continue
+    return total
 
 
 def _apply_webhook_event(payload: dict, event: PaymentEvent) -> None:
