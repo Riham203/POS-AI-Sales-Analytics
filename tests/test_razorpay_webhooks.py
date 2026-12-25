@@ -9,7 +9,7 @@ from app.extensions import db
 from app.models.order import Order
 from app.models.payment import Payment, PaymentEvent
 from app.models.user import User
-from app.services.payment_service import handle_webhook, verify_razorpay_payment_for_order
+from app.services.payment_service import _try_create_upi_qr, handle_webhook, verify_razorpay_payment_for_order
 
 
 class TestConfig:
@@ -52,7 +52,11 @@ class RazorpayWebhookTests(unittest.TestCase):
         db.session.add(PaymentEvent(
             payment=self.payment, event_type="upi_qr_created",
             gateway_event_id="local-upi-qr-test",
-            raw_payload=json.dumps({"qr_code_id": "qr_test_123", "active": True}),
+            raw_payload=json.dumps({
+                "qr_code_id": "qr_test_123", "phoenix_order_id": self.order.id,
+                "order_code": self.order.order_number, "reference_id": self.order.order_number,
+                "notes": {"order_code": self.order.order_number}, "active": True,
+            }),
             status="PROCESSED",
         ))
         db.session.commit()
@@ -87,6 +91,36 @@ class RazorpayWebhookTests(unittest.TestCase):
             },
         }
 
+    def _dynamic_payment_captured(self, event_id="evt_dynamic_capture_1"):
+        return {
+            "id": event_id,
+            "event": "payment.captured",
+            "payload": {"payment": {"entity": {
+                "id": "pay_dynamic_capture_123", "qr_code_id": "qr_test_123",
+                "amount": 12500, "currency": "INR", "status": "captured", "method": "upi",
+            }}},
+        }
+
+    def _dynamic_order_paid(self, event_id="evt_dynamic_order_paid_1"):
+        return {
+            "id": event_id,
+            "event": "order.paid",
+            "payload": {
+                "order": {"entity": {
+                    "id": "order_dynamic_qr_event", "amount": 12500, "currency": "INR",
+                    "status": "paid", "notes": {"order_code": self.order.order_number},
+                }},
+                "payment": {"entity": {
+                    "id": "pay_dynamic_order_paid_123", "amount": 12500,
+                    "currency": "INR", "status": "captured", "method": "upi",
+                    "qr_code_id": "qr_test_123",
+                }},
+                "qr_code": {"entity": {
+                    "id": "qr_test_123", "notes": {"order_code": self.order.order_number},
+                }},
+            },
+        }
+
     def test_signature_rejection_and_public_csrf_exempt_route(self):
         raw = b'{"id":"evt_bad","event":"payment.captured"}'
         response = self.client.post(
@@ -111,12 +145,104 @@ class RazorpayWebhookTests(unittest.TestCase):
     def test_duplicate_replay_only_settles_once(self):
         response = self._post_signed(self._qr_credited())
         replay = self._post_signed(self._qr_credited())
+        secondary_replay = self._post_signed(self._qr_credited("evt_qr_credited_secondary"))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(replay.status_code, 200)
         self.assertEqual(replay.get_json()["status"], "duplicate")
+        self.assertEqual(secondary_replay.status_code, 200)
+        self.assertEqual(secondary_replay.get_json()["status"], "ok")
+        db.session.expire_all()
         self.assertEqual(self.order.status, Order.STATUS_PAID)
         self.assertEqual(self.payment.status, Payment.STATUS_PAID)
         self.assertEqual(db.session.query(PaymentEvent).filter_by(gateway_event_id="evt_qr_credited_1").count(), 1)
+        self.assertEqual(db.session.query(PaymentEvent).filter_by(gateway_event_id="evt_qr_credited_secondary").one().status, "PROCESSED")
+
+    def test_dynamic_qr_payment_captured_correlates_by_qr_id_and_replays_idempotently(self):
+        payload = self._dynamic_payment_captured()
+        response = self._post_signed(payload)
+        replay = self._post_signed(payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["status"], "ok")
+        self.assertEqual(replay.get_json()["status"], "duplicate")
+        db.session.expire_all()
+        self.assertEqual(self.payment.razorpay_payment_id, "pay_dynamic_capture_123")
+        self.assertEqual(self.payment.status, Payment.STATUS_PAID)
+        self.assertEqual(self.order.status, Order.STATUS_PAID)
+        stored_event = db.session.query(PaymentEvent).filter_by(gateway_event_id="evt_dynamic_capture_1").one()
+        self.assertEqual(stored_event.payment_id, self.payment.id)
+        self.assertEqual(stored_event.status, "PROCESSED")
+        secondary = self._post_signed(self._dynamic_payment_captured("evt_dynamic_capture_secondary"))
+        self.assertEqual(secondary.get_json()["status"], "ok")
+        self.assertEqual(self.payment.status, Payment.STATUS_PAID)
+        self.assertEqual(db.session.query(PaymentEvent).filter_by(gateway_event_id="evt_dynamic_capture_secondary").one().status, "PROCESSED")
+
+    def test_dynamic_qr_order_paid_correlates_by_order_notes_and_qr_id(self):
+        payload = self._dynamic_order_paid()
+        response = self._post_signed(payload)
+        replay = self._post_signed(payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["status"], "ok")
+        self.assertEqual(replay.get_json()["status"], "duplicate")
+        db.session.expire_all()
+        self.assertEqual(self.payment.razorpay_payment_id, "pay_dynamic_order_paid_123")
+        self.assertEqual(self.payment.status, Payment.STATUS_PAID)
+        self.assertEqual(self.order.status, Order.STATUS_PAID)
+        event = db.session.query(PaymentEvent).filter_by(gateway_event_id="evt_dynamic_order_paid_1").one()
+        self.assertEqual(event.payment_id, self.payment.id)
+        self.assertEqual(event.status, "PROCESSED")
+
+    def test_webhook_logs_safe_correlation_and_final_status(self):
+        with self.assertLogs("phoenix_broast.payments", level="INFO") as captured:
+            response = self._post_signed(self._dynamic_payment_captured("evt_log_fields"))
+        self.assertEqual(response.status_code, 200)
+        output = "\n".join(captured.output)
+        for field in (
+            "event_type=payment.captured", "signature_valid=true", "extracted_ids=",
+            "matched_order_number=PB-20261225-74A4", "final_status=PAID",
+        ):
+            self.assertIn(field, output)
+        self.assertNotIn(TestConfig.RAZORPAY_WEBHOOK_SECRET, output)
+
+    def test_unmatched_dynamic_qr_identifiers_are_recorded_without_settling(self):
+        payload = {
+            "id": "evt_unknown_qr_payment", "event": "payment.captured",
+            "payload": {"payment": {"entity": {
+                "id": "pay_unknown_999", "qr_code_id": "qr_unknown_999",
+                "order_id": "order_unknown_999", "amount": 12500,
+                "currency": "INR", "status": "captured", "method": "upi",
+            }}},
+        }
+        response = self._post_signed(payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["status"], "ignored")
+        self.assertEqual(self.order.status, Order.STATUS_PENDING)
+        self.assertEqual(self.payment.status, Payment.STATUS_PENDING)
+        event = db.session.query(PaymentEvent).filter_by(gateway_event_id="evt_unknown_qr_payment").one()
+        self.assertIsNone(event.payment_id)
+        self.assertEqual(event.status, "IGNORED")
+
+    def test_dynamic_qr_creation_persists_all_correlation_metadata(self):
+        order = Order(
+            order_number="PB-QR-CREATE-22", idempotency_key="qr-create-order-key",
+            cashier_id=self.staff.id, source=Order.SOURCE_ONLINE,
+            status=Order.STATUS_PENDING, payment_method="UPI", total_paise=3000,
+        )
+        payment = Payment(order=order, amount_paise=3000, method=Payment.METHOD_UPI, status=Payment.STATUS_PENDING)
+        db.session.add_all([order, payment])
+        db.session.flush()
+        with patch("app.services.payment_service._razorpay_post", return_value={
+            "id": "qr_created_22", "image_url": "https://example.test/qr.png", "status": "active",
+        }) as create_qr:
+            _try_create_upi_qr(payment)
+        event = db.session.query(PaymentEvent).filter_by(payment_id=payment.id, event_type="upi_qr_created").one()
+        metadata = json.loads(event.raw_payload)
+        sent_payload = create_qr.call_args.args[1]
+        self.assertEqual(metadata["qr_code_id"], "qr_created_22")
+        self.assertEqual(metadata["phoenix_order_id"], order.id)
+        self.assertEqual(metadata["order_code"], order.order_number)
+        self.assertEqual(metadata["reference_id"], order.order_number)
+        self.assertEqual(metadata["notes"], {"order_code": order.order_number})
+        self.assertEqual(sent_payload["notes"], metadata["notes"])
 
     def test_dynamic_qr_event_matches_pending_payment_and_unlocks_receipt(self):
         with self.client.session_transaction() as session:
