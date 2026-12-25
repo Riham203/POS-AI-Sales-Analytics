@@ -10,7 +10,10 @@ from app.extensions import csrf, db
 from app.models.order import Order
 from app.models.payment import Payment
 from app.models.user import User
-from app.services.payment_service import PaymentError, handle_cashfree_webhook, handle_webhook, settle_as_cash, verify_checkout
+from app.services.payment_service import (
+    PaymentError, handle_cashfree_webhook, handle_webhook, reconcile_order_settlement,
+    settle_as_cash, verify_checkout, verify_razorpay_payment_for_order,
+)
 from app.routes.display import order_display_token
 from app.utils.decorators import role_required, wants_json
 
@@ -35,6 +38,8 @@ def pending(order_id: int):
     if order is None:
         flash("That order is not available.", "warning")
         return redirect(url_for("cashier.pos"))
+    if reconcile_order_settlement(order):
+        return redirect(url_for("receipts.customer", order_id=order.id))
     gateway = next((p for p in order.payments if p.razorpay_order_id), None)
     cash_paid_paise = sum(
         int(payment.amount_paise or 0)
@@ -116,14 +121,34 @@ def take_cash(order_id: int):
     return redirect(url_for("receipts.customer", order_id=order.id))
 
 
-@bp.route("/webhook/razorpay", methods=["POST"])
-@bp.route("/webhooks/razorpay", methods=["POST"])
+@bp.route("/payments/<int:order_id>/sync-razorpay", methods=["POST"])
+@role_required(*_STAFF)
+def sync_razorpay(order_id: int):
+    """Staff-only server-side verification for a Razorpay payment ID."""
+    order = _visible_order(order_id)
+    if order is None:
+        flash("That order is not available.", "warning")
+        return redirect(url_for("cashier.pos"))
+    try:
+        verify_razorpay_payment_for_order(order, request.form.get("razorpay_payment_id") or "")
+    except PaymentError as exc:
+        db.session.rollback()
+        flash(str(exc), "warning")
+        return redirect(url_for("payments.pending", order_id=order.id))
+    flash("Razorpay confirmed the payment and the receipt is unlocked.", "info")
+    return redirect(url_for("receipts.customer", order_id=order.id))
+
+
+@bp.route("/webhook/razorpay", methods=["POST"], strict_slashes=True)
+@bp.route("/webhooks/razorpay", methods=["POST"], strict_slashes=True)
 @csrf.exempt
 def razorpay_webhook():
     # Signature is HMAC-SHA256 over these exact bytes. Do not parse the body first.
     raw = request.get_data(cache=False, as_text=False) or b""
     status, code = handle_webhook(raw, request.headers.get("X-Razorpay-Signature"))
-    return jsonify(status=status), code
+    response = jsonify(status=status)
+    response.headers["Cache-Control"] = "no-store"
+    return response, code
 
 
 @bp.route("/webhooks/cashfree", methods=["POST"], strict_slashes=True)

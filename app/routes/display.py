@@ -10,6 +10,7 @@ from sqlalchemy import select
 from app.extensions import db
 from app.models.order import Order
 from app.models.payment import Payment, PaymentEvent
+from app.services.payment_service import reconcile_order_settlement
 
 bp = Blueprint("display", __name__)
 _TOKEN_SALT = "phoenix-customer-qr-v1"
@@ -66,6 +67,7 @@ def _display_state(order_id: int | None) -> dict:
         query = query.where(Order.id == order_id)
     payments = db.session.scalars(query.order_by(Payment.id.desc()).limit(30)).all()
     for payment in payments:
+        reconcile_order_settlement(payment.order)
         qr = _qr_for_payment(payment)
         if qr:
             payload = _qr_payload(payment, qr, order_id)

@@ -25,6 +25,7 @@ from app.models.vehicle import CanteenVehicle
 from app.services.audit import record_audit
 from app.services.analytics import build_analytics
 from app.services.live_tracking import assignment_for_vehicle, assignments_by_vehicle, heartbeat_for, set_vehicle_cashiers
+from app.services.payment_service import reconcile_order_settlement
 from app.services.session_service import cash_position
 from app.utils.decorators import role_required
 from app.utils.money import rupees_to_paise
@@ -148,6 +149,11 @@ def _flag(name: str) -> bool:
 @bp.route("/dashboard")
 @role_required(User.ROLE_ADMIN)
 def dashboard():
+    for pending_order in db.session.scalars(
+        select(Order).where(Order.status == Order.STATUS_PENDING)
+        .order_by(Order.created_at.desc()).limit(8)
+    ).all():
+        reconcile_order_settlement(pending_order)
     analytics_data = build_analytics("today")
     local_now = datetime.now(ZoneInfo("Asia/Kolkata"))
     local_start = datetime.combine(local_now.date(), time.min, tzinfo=local_now.tzinfo)
@@ -292,6 +298,8 @@ def dashboard():
 def orders():
     filters, statement, local_tz = _orders_filter(request.args)
     recent_orders = db.session.scalars(statement.order_by(Order.created_at.desc()).limit(100)).all()
+    for order in recent_orders:
+        reconcile_order_settlement(order)
     local_order_times = {}
     for order in recent_orders:
         created = order.created_at.replace(tzinfo=timezone.utc) if order.created_at.tzinfo is None else order.created_at

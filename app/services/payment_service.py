@@ -214,20 +214,56 @@ def handle_webhook(raw: bytes, signature_header: str | None) -> tuple[str, int]:
     """Idempotent Razorpay webhook. Invalid signatures never settle an order."""
     secret = current_app.config.get("RAZORPAY_WEBHOOK_SECRET") or ""
     if not _webhook_signature_ok(secret, raw if isinstance(raw, bytes) else b"", signature_header):
-        logger.info("razorpay webhook signature mismatch")
+        logger.warning(
+            "razorpay webhook signature=rejected event=%s body_bytes=%s",
+            _untrusted_webhook_event_type(raw), len(raw or b""),
+        )
         return "rejected", 400
     try:
         payload = json.loads(raw.decode() or "{}")
     except (UnicodeDecodeError, json.JSONDecodeError):
         return "rejected", 400
     event_id = str(payload.get("id") or "").strip()
+    event_kind = str(payload.get("event") or "unknown")[:64]
     if not event_id:
+        logger.warning("razorpay webhook signature=valid event=%s result=missing_event_id", event_kind)
         return "rejected", 400
-    if db.session.scalar(select(PaymentEvent.id).where(PaymentEvent.gateway_event_id == event_id)):
+    existing = db.session.scalar(select(PaymentEvent).where(PaymentEvent.gateway_event_id == event_id))
+    if existing is not None:
+        if existing.status == "IGNORED" and existing.payment_id is None:
+            try:
+                _apply_webhook_event(payload, existing)
+                db.session.commit()
+                if existing.payment_id is not None and existing.status == "PROCESSED":
+                    matched = existing.payment
+                    logger.info(
+                        "razorpay webhook signature=valid event=%s event_id=%s result=reprocessed_ignored order_number=%s payment_row_id=%s razorpay_payment_id=%s final_status=%s",
+                        event_kind, event_id[:128],
+                        matched.order.order_number if matched and matched.order else "unmatched",
+                        matched.id if matched else "none",
+                        _entity(payload, "payment").get("id", "none"),
+                        matched.order.status if matched and matched.order else "unchanged",
+                    )
+                    return "reprocessed", 200
+            except (IntegrityError, PaymentError):
+                db.session.rollback()
+            except Exception:
+                db.session.rollback()
+                logger.exception("razorpay ignored-event reprocess failed event=%s event_id=%s", event_kind, event_id[:128])
+                return "error", 500
+        existing_payment = existing.payment
+        logger.info(
+            "razorpay webhook signature=valid event=%s event_id=%s result=duplicate order_number=%s payment_row_id=%s razorpay_payment_id=%s final_status=%s",
+            event_kind, event_id[:128],
+            existing_payment.order.order_number if existing_payment and existing_payment.order else "unmatched",
+            existing_payment.id if existing_payment else "none",
+            _entity(payload, "payment").get("id", "none"),
+            existing_payment.order.status if existing_payment and existing_payment.order else "unchanged",
+        )
         return "duplicate", 200
 
     event = PaymentEvent(
-        event_type=str(payload.get("event") or "unknown")[:64],
+        event_type=event_kind,
         gateway_event_id=event_id[:128],
         raw_payload=raw.decode(errors="replace")[:20000],
         status="PROCESSED",
@@ -238,11 +274,27 @@ def handle_webhook(raw: bytes, signature_header: str | None) -> tuple[str, int]:
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
+        logger.info("razorpay webhook signature=valid event=%s event_id=%s result=duplicate_race", event_kind, event_id[:128])
         return "duplicate", 200
     except PaymentError:
         event.status = "IGNORED"
         db.session.commit()
+        logger.warning("razorpay webhook signature=valid event=%s event_id=%s result=ignored_payment_error", event_kind, event_id[:128])
         return "ignored", 200
+    except Exception:
+        db.session.rollback()
+        logger.exception("razorpay webhook processing failed event=%s event_id=%s", event_kind, event_id[:128])
+        return "error", 500
+    matched = event.payment
+    logger.info(
+        "razorpay webhook signature=valid event=%s event_id=%s order_number=%s payment_row_id=%s razorpay_payment_id=%s event_status=%s final_status=%s",
+        event_kind, event_id[:128],
+        matched.order.order_number if matched and matched.order else "unmatched",
+        matched.id if matched else "none",
+        _entity(payload, "payment").get("id", "none"),
+        event.status,
+        matched.order.status if matched and matched.order else "unchanged",
+    )
     return "ok", 200
 
 
@@ -378,6 +430,152 @@ def cashfree_paid_paise(payment: Payment) -> int:
     return total
 
 
+def upi_payment_progress(order: Order) -> tuple[int, int]:
+    """Return expected and settled UPI paise across Razorpay and Cashfree ledgers."""
+    upi_payments = [payment for payment in order.payments if payment.method in (Payment.METHOD_UPI, Payment.METHOD_RAZORPAY)]
+    expected = sum(int(payment.amount_paise or 0) for payment in upi_payments)
+    paid = 0
+    for payment in upi_payments:
+        if payment.status == Payment.STATUS_PAID:
+            paid += int(payment.amount_paise or 0)
+        else:
+            paid += min(cashfree_paid_paise(payment), int(payment.amount_paise or 0))
+    return expected, paid
+
+
+def reconcile_order_settlement(order: Order) -> bool:
+    """Repair stale order state from settled payment ledger rows, idempotently."""
+    if order.status == Order.STATUS_PAID:
+        return True
+    paid_paise = 0
+    settlement_payment = None
+    for payment in order.payments:
+        if payment.status == Payment.STATUS_PAID:
+            paid_paise += int(payment.amount_paise or 0)
+            settlement_payment = payment
+        elif payment.method in (Payment.METHOD_UPI, Payment.METHOD_RAZORPAY):
+            collected = cashfree_paid_paise(payment)
+            if collected >= int(payment.amount_paise or 0) and int(payment.amount_paise or 0) > 0:
+                payment.status = Payment.STATUS_PAID
+                paid_paise += int(payment.amount_paise or 0)
+                settlement_payment = payment
+    if paid_paise < int(order.total_paise or 0) or int(order.total_paise or 0) <= 0:
+        return False
+    order.status = Order.STATUS_PAID
+    if order.payment_method != "SPLIT" and settlement_payment is not None:
+        order.payment_method = settlement_payment.method
+    ensure_jobs(order)
+    record_audit("payment_reconciled", entity="order", entity_id=order.id, detail=order.order_number)
+    db.session.commit()
+    logger.info(
+        "payment settlement reconciled order_number=%s paid_paise=%s expected_paise=%s status=%s",
+        order.order_number, paid_paise, int(order.total_paise or 0), order.status,
+    )
+    return True
+
+
+def verify_razorpay_payment_for_order(order: Order, razorpay_payment_id: str) -> Order:
+    """Staff-requested server-side fetch and linkage check for a captured payment."""
+    payment_id = str(razorpay_payment_id or "").strip()
+    if not payment_id.startswith("pay_") or len(payment_id) > 80:
+        raise PaymentError("Enter a valid Razorpay payment ID.")
+    if order.source != Order.SOURCE_ONLINE:
+        raise PaymentError("Offline orders cannot be verified as UPI.")
+    if reconcile_order_settlement(order):
+        return order
+    payment = db.session.scalar(
+        select(Payment).where(
+            Payment.order_id == order.id,
+            Payment.method.in_((Payment.METHOD_UPI, Payment.METHOD_RAZORPAY)),
+        ).order_by(Payment.id.desc()).with_for_update()
+    )
+    if payment is None:
+        raise PaymentError("There is no UPI payment to verify for this order.")
+    if payment.status == Payment.STATUS_PAID and payment.razorpay_payment_id == payment_id:
+        return order
+    remote = _fetch_gateway_payment(payment_id)
+    if _exact_paise(remote.get("amount")) != int(payment.amount_paise or 0) or remote.get("currency") != "INR":
+        raise PaymentError("The captured payment amount or currency does not match this order.")
+    if remote.get("status") != "captured":
+        raise PaymentError("Razorpay has not captured this payment yet.")
+    if remote.get("method") != "upi":
+        raise PaymentError("The Razorpay payment is not a UPI payment.")
+    notes = _note_map(remote)
+    reference = str(remote.get("reference_id") or notes.get("reference_id") or notes.get("order_code") or "").strip()
+    remote_order_id = str(remote.get("order_id") or "").strip()
+    qr_id = str(remote.get("qr_code_id") or "").strip()
+    local_qr_id = _qr_id_for_payment(payment)
+    linked = (
+        (payment.razorpay_order_id and remote_order_id == payment.razorpay_order_id)
+        or (local_qr_id and (qr_id == local_qr_id or _razorpay_qr_contains_payment(local_qr_id, payment_id)))
+        or reference == order.order_number
+    )
+    if not linked:
+        raise PaymentError("That Razorpay payment is not linked to this order.")
+    payment.razorpay_payment_id = payment_id
+    payment.status = Payment.STATUS_PAID
+    order.status = Order.STATUS_PAID
+    if order.payment_method != "SPLIT":
+        order.payment_method = payment.method
+    event_id = ("razorpay-sync:" + payment_id)[:128]
+    existing = db.session.scalar(select(PaymentEvent).where(PaymentEvent.gateway_event_id == event_id))
+    if existing is None:
+        db.session.add(PaymentEvent(
+            payment=payment, event_type="payment.sync_verified", gateway_event_id=event_id,
+            raw_payload=json.dumps({"payment_id": payment_id, "order_code": order.order_number, "amount_paise": int(payment.amount_paise)}),
+            status="PROCESSED",
+        ))
+    ensure_jobs(order)
+    record_audit("payment_sync_verified", entity="order", entity_id=order.id, detail=payment_id)
+    db.session.commit()
+    logger.info(
+        "razorpay staff sync order_number=%s payment_row_id=%s razorpay_payment_id=%s status=%s",
+        order.order_number, payment.id, payment_id, order.status,
+    )
+    return order
+
+
+def _qr_id_for_payment(payment: Payment) -> str | None:
+    row = db.session.scalar(select(PaymentEvent).where(
+        PaymentEvent.payment_id == payment.id,
+        PaymentEvent.event_type == "upi_qr_created",
+    ).order_by(PaymentEvent.id.desc()).limit(1))
+    try:
+        data = json.loads(row.raw_payload or "{}") if row else {}
+        return str(data.get("qr_code_id") or "") or None
+    except (TypeError, json.JSONDecodeError):
+        return None
+
+
+def _razorpay_qr_contains_payment(qr_id: str, payment_id: str) -> bool:
+    """Ask Razorpay to confirm a payment ID belongs to this dynamic QR."""
+    key_id = current_app.config.get("RAZORPAY_KEY_ID") or ""
+    key_secret = current_app.config.get("RAZORPAY_KEY_SECRET") or ""
+    if not key_id or not key_secret or not qr_id or not payment_id:
+        return False
+    token = base64.b64encode(f"{key_id}:{key_secret}".encode()).decode()
+    path = f"/v1/payments/qr_codes/{urllib.parse.quote(qr_id, safe='')}/payments?count=100"
+    request = urllib.request.Request(
+        "https://api.razorpay.com" + path,
+        headers={"Authorization": f"Basic {token}"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            data = json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        _log_gateway_failure("QR payment lookup", _GatewayCallError(int(exc.code), "lookup_failed"))
+        return False
+    except (urllib.error.URLError, TimeoutError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    rows = data.get("items") or data.get("payments") or []
+    return isinstance(rows, list) and any(
+        isinstance(row, dict) and str(row.get("id") or "") == payment_id
+        for row in rows
+    )
+
+
 def _apply_webhook_event(payload: dict, event: PaymentEvent) -> None:
     kind = payload.get("event")
     if kind == "qr_code.credited":
@@ -471,41 +669,81 @@ def _apply_settlement_event(payload: dict, event: PaymentEvent, kind: str) -> No
 
 
 def _match_webhook_payment(payload: dict, event: PaymentEvent) -> Payment | None:
-    """Resolve a signed event by Razorpay order id, our order code, or QR id."""
+    """Resolve Razorpay events via payment, order, QR, reference, or our order code."""
     payment_entity = _entity(payload, "payment")
     order_entity = _entity(payload, "order")
     qr_entity = _entity(payload, "qr_code")
     notes = _note_map(payment_entity)
     notes.update(_note_map(order_entity))
+    notes.update(_note_map(qr_entity))
     rp_order_id = str(payment_entity.get("order_id") or order_entity.get("id") or "").strip()
-    order_code = str(notes.get("order_code") or "").strip()[:32]
-    qr_id = str(qr_entity.get("id") or payment_entity.get("qr_code_id") or "").strip()
-    found: dict[str, Payment] = {}
+    gateway_payment_id = str(payment_entity.get("id") or "").strip()
+    references = [
+        notes.get("order_code"), notes.get("reference_id"), notes.get("phoenix_order_code"),
+        payment_entity.get("reference_id"), order_entity.get("receipt"),
+        order_entity.get("order_code"),
+    ]
+    order_codes = [str(value).strip()[:32] for value in references if value not in (None, "")]
+    qr_id = str(
+        qr_entity.get("id") or payment_entity.get("qr_code_id")
+        or notes.get("qr_code_id") or payment_entity.get("reference_id") or ""
+    ).strip()
+    found: list[tuple[str, Payment]] = []
+    if gateway_payment_id:
+        match = db.session.scalar(select(Payment).where(Payment.razorpay_payment_id == gateway_payment_id))
+        if match is not None:
+            found.append(("razorpay_payment_id", match))
     if rp_order_id:
         match = db.session.scalar(select(Payment).where(Payment.razorpay_order_id == rp_order_id))
         if match is not None:
-            found["razorpay_order_id"] = match
-    if order_code:
+            found.append(("razorpay_order_id", match))
+    for order_code in order_codes:
         match = _upi_payment_for_order_code(order_code)
         if match is not None:
-            found["order_code"] = match
+            found.append(("order_code", match))
     if qr_id:
         match = _payment_for_qr(qr_id)
         if match is not None:
-            found["qr_id"] = match
-    distinct = {item.id: item for item in found.values()}
-    if len(distinct) != 1:
+            found.append(("qr_id", match))
+        # Some QR integrations surface the QR reference through notes rather
+        # than a nested qr_code entity. _payment_for_qr accepts only exact ID.
+    distinct = {item.id: item for _reason, item in found}
+    order_ids = {item.order_id for item in distinct.values()}
+    if len(order_ids) > 1:
         logger.info(
-            "razorpay webhook lookup mismatch: event=%s has_order_id=%s has_order_code=%s has_qr_id=%s matches=%s",
+            "razorpay webhook lookup mismatch: event=%s order_id=%s payment_id=%s order_codes=%s qr_id=%s matches=%s",
             event.event_type,
-            bool(rp_order_id),
-            bool(order_code),
-            bool(qr_id),
+            bool(rp_order_id), bool(gateway_payment_id), len(order_codes), bool(qr_id),
             len(distinct),
         )
         event.status = "IGNORED"
         return None
-    payment = next(iter(distinct.values()))
+    if len(distinct) > 1:
+        # Distinct attempts can belong to the same business order. Prefer an
+        # exact gateway payment, then QR or order reference, then the pending UPI leg.
+        priority = {"razorpay_payment_id": 0, "qr_id": 1, "razorpay_order_id": 2, "order_code": 3}
+        chosen_kind, payment = min(found, key=lambda row: priority.get(row[0], 9))
+        same_order_pending = _upi_payment_for_order_code(payment.order.order_number)
+        if same_order_pending is not None and same_order_pending.status == Payment.STATUS_PENDING:
+            if chosen_kind == "order_code" or (chosen_kind not in ("razorpay_payment_id", "qr_id") and payment.status != Payment.STATUS_PENDING):
+                payment = same_order_pending
+    elif distinct:
+        payment = next(iter(distinct.values()))
+    else:
+        # Last-resort reference mapping: a provider can put the merchant code in
+        # payment.reference_id even when notes and order entities are omitted.
+        payment = None
+        for candidate in order_codes:
+            payment = _upi_payment_for_order_code(candidate)
+            if payment is not None:
+                break
+        if payment is None:
+            logger.info(
+                "razorpay webhook lookup mismatch: event=%s order_id=%s payment_id=%s order_codes=%s qr_id=%s matches=0",
+                event.event_type, bool(rp_order_id), bool(gateway_payment_id), len(order_codes), bool(qr_id),
+            )
+            event.status = "IGNORED"
+            return None
     event.payment = payment
     order = payment.order
     if order.source == Order.SOURCE_OFFLINE:
@@ -561,11 +799,14 @@ def _apply_qr_credited(payload: dict, event: PaymentEvent) -> None:
     qr_entity = ((body.get("qr_code") or {}).get("entity") or {})
     payment_entity = ((body.get("payment") or {}).get("entity") or {})
     qr_id = str(qr_entity.get("id") or "")
-    payment = _payment_for_qr(qr_id)
+    payment = _payment_for_qr(qr_id) if qr_id else None
+    if payment is None:
+        payment = _match_webhook_payment(payload, event)
     if payment is None:
         event.status = "IGNORED"
         return
     event.payment = payment
+    order = payment.order
     qr_created = db.session.scalar(select(PaymentEvent).where(
         PaymentEvent.payment_id == payment.id,
         PaymentEvent.event_type == "upi_qr_created",
@@ -574,10 +815,20 @@ def _apply_qr_credited(payload: dict, event: PaymentEvent) -> None:
         qr_data = json.loads(qr_created.raw_payload or "{}") if qr_created else {}
     except (TypeError, json.JSONDecodeError):
         qr_data = {}
-    if qr_data.get("qr_code_id") != qr_id or not qr_data.get("active", True):
+    qr_notes = _note_map(qr_entity)
+    payment_notes = _note_map(payment_entity)
+    reference_matches = any(
+        str(value or "").strip() == order.order_number
+        for value in (
+            qr_notes.get("order_code"), qr_notes.get("reference_id"),
+            payment_notes.get("order_code"), payment_notes.get("reference_id"),
+            qr_entity.get("reference_id"), payment_entity.get("reference_id"),
+        )
+    )
+    qr_matches = (bool(qr_id) and qr_data.get("qr_code_id") == qr_id) or (not qr_id and reference_matches and bool(qr_data.get("qr_code_id")))
+    if not qr_matches:
         event.status = "IGNORED"
         return
-    order = payment.order
     amount = payment_entity.get("amount")
     if (order.source != Order.SOURCE_ONLINE or payment.method != Payment.METHOD_UPI
             or payment.status != Payment.STATUS_PENDING or order.status != Order.STATUS_PENDING
@@ -606,6 +857,18 @@ def _exact_paise(value) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _untrusted_webhook_event_type(raw: bytes) -> str:
+    """Extract a bounded label for rejection logs only; never use it to process."""
+    if not isinstance(raw, bytes) or len(raw) > 65536:
+        return "unknown"
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+        value = payload.get("event") if isinstance(payload, dict) else None
+        return "".join(ch for ch in str(value or "unknown")[:64] if ch.isalnum() or ch in "._-") or "unknown"
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "unknown"
 
 
 def _log_gateway_failure(action: str, exc: _GatewayCallError) -> None:

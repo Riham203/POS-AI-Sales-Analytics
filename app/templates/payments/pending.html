@@ -37,6 +37,14 @@
     <p class="fine">An offline non-cash order stays unpaid. Take cash if the customer pays in notes.</p>
   {% endif %}
 
+  {% if order.source != "OFFLINE" and order.status != "PAID" and order.payment_method in ["UPI", "SPLIT", "RAZORPAY"] %}
+    <form method="post" action="{{ url_for('payments.sync_razorpay', order_id=order.id) }}" class="stack razorpay-sync-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label class="field-label">Razorpay payment ID <span class="optional">Use the captured <code>pay_…</code> ID</span><input name="razorpay_payment_id" required maxlength="80" pattern="pay_[A-Za-z0-9]+" placeholder="pay_…"></label>
+      <button type="submit" class="button-secondary">Sync / Verify Razorpay payment</button>
+    </form>
+  {% endif %}
+
   {% if order.status != "PAID" %}
     <form method="post" action="{{ url_for('payments.take_cash', order_id=order.id) }}" class="stack">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

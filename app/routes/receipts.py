@@ -8,7 +8,7 @@ from app.models.order import Order
 from app.models.payment import Payment
 from app.models.receipt import ReceiptPrintJob
 from app.models.user import User
-from app.services.payment_service import cashfree_paid_paise
+from app.services.payment_service import reconcile_order_settlement, upi_payment_progress
 from app.services.receipt_service import job_for, mark_printed, mark_reprint
 from app.utils.decorators import role_required, wants_json
 
@@ -57,13 +57,16 @@ def _render(order: Order, kind: str):
 
 def _payment_lock_response(order: Order):
     """Keep receipts closed until the expected UPI balance is fully settled."""
+    reconcile_order_settlement(order)
     if order.status == Order.STATUS_PAID:
         return None
-    upi_payments = [payment for payment in order.payments if payment.method == Payment.METHOD_UPI]
-    expected_upi_paise = sum(int(payment.amount_paise or 0) for payment in upi_payments)
-    paid_paise = sum(cashfree_paid_paise(payment) for payment in upi_payments)
+    expected_upi_paise, paid_paise = upi_payment_progress(order)
     if expected_upi_paise <= 0:
         expected_upi_paise = int(order.total_paise or 0)
+        paid_paise = sum(
+            int(payment.amount_paise or 0)
+            for payment in order.payments if payment.status == Payment.STATUS_PAID
+        )
     remaining_due = max(expected_upi_paise - paid_paise, 0)
     if paid_paise >= expected_upi_paise:
         return None
