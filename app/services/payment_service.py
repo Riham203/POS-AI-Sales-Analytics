@@ -641,20 +641,30 @@ def _extract_webhook_identifiers(payload: dict) -> dict:
     notes: dict[str, str] = {}
     for entity in (payment_entity, order_entity, qr_entity):
         for key, value in _note_map(entity).items():
-            if key in {"order_code", "phoenix_order_code", "reference_id", "qr_code_id"} and value.strip():
+            if key in {
+                "order_code", "phoenix_order_code", "reference_id", "qr_code_id",
+                "order_id", "razorpay_order_id", "payment_id",
+            } and value.strip():
                 notes[key] = value.strip()[:128]
-    provider_order_id = payment_entity.get("order_id") or order_entity.get("id")
-    qr_id = qr_entity.get("id") or payment_entity.get("qr_code_id") or notes.get("qr_code_id")
+    provider_order_id = (
+        payment_entity.get("order_id") or order_entity.get("id") or order_entity.get("order_id")
+        or payload.get("order_id")
+        or notes.get("razorpay_order_id") or notes.get("order_id")
+    )
+    qr_id = (
+        qr_entity.get("id") or qr_entity.get("qr_id") or payment_entity.get("qr_code_id")
+        or payment_entity.get("qr_id") or payload.get("qr_id") or notes.get("qr_code_id")
+    )
     reference_id = (
         payment_entity.get("reference_id") or order_entity.get("reference_id")
-        or qr_entity.get("reference_id") or notes.get("reference_id")
+        or qr_entity.get("reference_id") or payload.get("reference_id") or notes.get("reference_id")
     )
     order_code = (
         notes.get("order_code") or notes.get("phoenix_order_code")
         or order_entity.get("receipt") or order_entity.get("order_code")
     )
     result = {
-        "payment_id": payment_entity.get("id"),
+        "payment_id": payment_entity.get("id") or notes.get("payment_id"),
         "order_id": provider_order_id,
         "qr_id": qr_id,
         "reference_id": reference_id or order_code,
@@ -756,9 +766,9 @@ def _match_webhook_payment(payload: dict, event: PaymentEvent) -> Payment | None
     order_ids = {item.order_id for item in distinct.values()}
     if len(order_ids) > 1:
         logger.info(
-            "razorpay webhook correlation conflict event_type=%s payment_id=%s order_id=%s qr_id=%s order_codes=%s matched_order_number=conflict final_status=ignored",
-            event.event_type, gateway_payment_id[:128], rp_order_id[:128], qr_id[:128],
-            json.dumps(order_codes, separators=(",", ":")),
+            "razorpay webhook correlation conflict event_type=%s signature_valid=true extracted_ids=%s matched_order_number=conflict final_status=ignored",
+            event.event_type,
+            json.dumps(identifiers, separators=(",", ":"), sort_keys=True),
         )
         event.status = "IGNORED"
         return None
@@ -783,9 +793,9 @@ def _match_webhook_payment(payload: dict, event: PaymentEvent) -> Payment | None
                 break
         if payment is None:
             logger.info(
-                "razorpay webhook correlation unmatched event_type=%s payment_id=%s order_id=%s qr_id=%s order_codes=%s matched_order_number=none final_status=ignored",
-                event.event_type, gateway_payment_id[:128], rp_order_id[:128], qr_id[:128],
-                json.dumps(order_codes, separators=(",", ":")),
+                "razorpay webhook correlation unmatched event_type=%s signature_valid=true extracted_ids=%s matched_order_number=none final_status=ignored",
+                event.event_type,
+                json.dumps(identifiers, separators=(",", ":"), sort_keys=True),
             )
             event.status = "IGNORED"
             return None

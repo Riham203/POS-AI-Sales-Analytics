@@ -121,6 +121,27 @@ class RazorpayWebhookTests(unittest.TestCase):
             },
         }
 
+    def _make_split_order(self, suffix):
+        order = Order(
+            order_number=f"PB-SPLIT-{suffix}", idempotency_key=f"split-order-{suffix}",
+            cashier_id=self.staff.id, source=Order.SOURCE_ONLINE,
+            status=Order.STATUS_PENDING, payment_method="SPLIT", total_paise=10000,
+        )
+        cash = Payment(order=order, amount_paise=6000, method=Payment.METHOD_CASH, status=Payment.STATUS_PAID)
+        upi = Payment(order=order, amount_paise=4000, method=Payment.METHOD_UPI, status=Payment.STATUS_PENDING)
+        db.session.add_all([order, cash, upi])
+        db.session.flush()
+        db.session.add(PaymentEvent(
+            payment=upi, event_type="upi_qr_created", gateway_event_id=f"local-split-qr-{suffix}",
+            raw_payload=json.dumps({
+                "qr_code_id": f"qr_split_{suffix}", "phoenix_order_id": order.id,
+                "order_code": order.order_number, "reference_id": order.order_number,
+                "notes": {"order_code": order.order_number},
+            }), status="PROCESSED",
+        ))
+        db.session.commit()
+        return order, cash, upi
+
     def test_signature_rejection_and_public_csrf_exempt_route(self):
         raw = b'{"id":"evt_bad","event":"payment.captured"}'
         response = self.client.post(
@@ -191,6 +212,45 @@ class RazorpayWebhookTests(unittest.TestCase):
         self.assertEqual(event.payment_id, self.payment.id)
         self.assertEqual(event.status, "PROCESSED")
 
+    def test_split_payment_captured_settles_remaining_upi_and_closes_order(self):
+        order, cash, upi = self._make_split_order("CAPTURE")
+        payload = {
+            "id": "evt_split_capture", "event": "payment.captured",
+            "payload": {"payment": {"entity": {
+                "id": "pay_split_capture", "qr_code_id": "qr_split_CAPTURE",
+                "amount": 4000, "currency": "INR", "status": "captured", "method": "upi",
+            }}},
+        }
+        response = self._post_signed(payload)
+        db.session.expire_all()
+        self.assertEqual(response.get_json()["status"], "ok")
+        self.assertEqual(order.status, Order.STATUS_PAID)
+        self.assertEqual(upi.status, Payment.STATUS_PAID)
+        self.assertEqual(cash.status, Payment.STATUS_PAID)
+        paid_paise = sum(int(p.amount_paise) for p in order.payments if p.status == Payment.STATUS_PAID)
+        self.assertEqual(order.total_paise - paid_paise, 0)
+
+    def test_split_qr_credited_settles_remaining_upi_and_closes_order(self):
+        order, cash, upi = self._make_split_order("CREDIT")
+        payload = {
+            "id": "evt_split_qr_credited", "event": "qr_code.credited",
+            "payload": {
+                "qr_code": {"entity": {"id": "qr_split_CREDIT"}},
+                "payment": {"entity": {
+                    "id": "pay_split_credited", "amount": 4000,
+                    "currency": "INR", "status": "captured", "method": "upi",
+                }},
+            },
+        }
+        response = self._post_signed(payload)
+        db.session.expire_all()
+        self.assertEqual(response.get_json()["status"], "ok")
+        self.assertEqual(order.status, Order.STATUS_PAID)
+        self.assertEqual(upi.status, Payment.STATUS_PAID)
+        self.assertEqual(cash.status, Payment.STATUS_PAID)
+        paid_paise = sum(int(p.amount_paise) for p in order.payments if p.status == Payment.STATUS_PAID)
+        self.assertEqual(order.total_paise - paid_paise, 0)
+
     def test_webhook_logs_safe_correlation_and_final_status(self):
         with self.assertLogs("phoenix_broast.payments", level="INFO") as captured:
             response = self._post_signed(self._dynamic_payment_captured("evt_log_fields"))
@@ -210,9 +270,12 @@ class RazorpayWebhookTests(unittest.TestCase):
                 "id": "pay_unknown_999", "qr_code_id": "qr_unknown_999",
                 "order_id": "order_unknown_999", "amount": 12500,
                 "currency": "INR", "status": "captured", "method": "upi",
+                "reference_id": "ref_unknown_999",
+                "notes": {"order_code": "PB-UNKNOWN-999", "reference_id": "ref_note_999"},
             }}},
         }
-        response = self._post_signed(payload)
+        with self.assertLogs("phoenix_broast.payments", level="INFO") as captured:
+            response = self._post_signed(payload)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["status"], "ignored")
         self.assertEqual(self.order.status, Order.STATUS_PENDING)
@@ -220,6 +283,12 @@ class RazorpayWebhookTests(unittest.TestCase):
         event = db.session.query(PaymentEvent).filter_by(gateway_event_id="evt_unknown_qr_payment").one()
         self.assertIsNone(event.payment_id)
         self.assertEqual(event.status, "IGNORED")
+        output = "\n".join(captured.output)
+        self.assertIn('"payment_id":"pay_unknown_999"', output)
+        self.assertIn('"order_id":"order_unknown_999"', output)
+        self.assertIn('"qr_id":"qr_unknown_999"', output)
+        self.assertIn('"reference_id":"ref_unknown_999"', output)
+        self.assertIn('"order_code":"PB-UNKNOWN-999"', output)
 
     def test_dynamic_qr_creation_persists_all_correlation_metadata(self):
         order = Order(
