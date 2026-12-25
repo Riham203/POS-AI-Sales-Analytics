@@ -10,7 +10,6 @@
   </p>
   {% if order.payment_method == "SPLIT" %}<p>Cash collected: {{ format_inr(cash_paid_paise) }} · UPI balance: {{ format_inr(upi_due_paise) }}</p>{% endif %}
   {% if display_qr_url %}<p><a class="button-secondary" href="{{ display_qr_url }}" target="_blank" rel="noopener">{% if has_customer_qr %}Open customer QR display{% else %}Open customer payment display{% endif %}</a></p>{% endif %}
-  <p><button type="button" class="gold" id="open-paid-receipt" data-receipt-url="{{ url_for('receipts.customer', order_id=order.id) }}" disabled>Receipt will be ready after payment</button></p>
   <p class="unpaid-banner">This order stays pending until Razorpay confirms the UPI payment.</p>
   <ul class="slip-lines">
     {% for line in order.items %}
@@ -82,30 +81,13 @@
     });
   }
   const statusUrl = {{ display_status_url|tojson }};
-  const openReceiptButton = document.getElementById("open-paid-receipt");
-  let paidTransitionHandled = false;
-  function receiptPrintUrl() {
-    const target = new URL(openReceiptButton.dataset.receiptUrl, window.location.href);
-    target.searchParams.set("autoprint", "1");
-    return target.href;
-  }
-  openReceiptButton.addEventListener("click", function () {
-    if (!paidTransitionHandled) return;
-    window.location.assign(receiptPrintUrl());
-  });
   if (statusUrl) {
     const watchPayment = async () => {
       try {
         const response = await fetch(statusUrl, { cache: "no-store", credentials: "same-origin" });
         if (!response.ok) return;
         const data = await response.json();
-        if (data.status === "paid" && data.receipt_url && !paidTransitionHandled) {
-          // Same-tab navigation is reliable on mobile and avoids popup blockers.
-          paidTransitionHandled = true;
-          openReceiptButton.disabled = false;
-          openReceiptButton.textContent = "Open / Print Receipt";
-          window.location.assign(receiptPrintUrl());
-        }
+        if (data.status === "paid" && data.receipt_url) window.location.assign(data.receipt_url);
       } catch (_error) { /* keep the pending bill on screen until the next poll */ }
     };
     watchPayment();
