@@ -41,7 +41,10 @@ def _qr_for_payment(payment: Payment) -> dict | None:
         return None
     try:
         data = json.loads(row.raw_payload or "{}")
-        return data if isinstance(data, dict) and data.get("active", True) else None
+        # QR visibility is scoped by the signed order token in _display_state.
+        # The legacy `active` bit is global (new orders retire previous QRs),
+        # so honoring it here made an older order's own phone link go idle.
+        return data if isinstance(data, dict) else None
     except (TypeError, json.JSONDecodeError):
         return None
 
