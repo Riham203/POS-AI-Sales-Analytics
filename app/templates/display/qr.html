@@ -51,12 +51,21 @@
     const checkout = document.getElementById("checkout-link");
     const reference = document.getElementById("reference");
     const state = document.getElementById("state");
-    let ignoredTerminalCode = "";
+    let terminalCode = "";
     let clearTimer = null;
+    let pollTimer = null;
     function money(paise) { return "₹" + (Math.max(0, Number(paise) || 0) / 100).toFixed(2); }
+    function hideQr() {
+      wrap.hidden = true;
+      image.hidden = true;
+      image.removeAttribute("src");
+      image.dataset.payload = "";
+      qrString.hidden = true;
+      qrString.textContent = "";
+    }
     function showIdle() {
       heading.textContent = "Ready for payment"; hint.textContent = "Your cashier will display the next payment here.";
-      amount.hidden = true; code.textContent = ""; wrap.hidden = true; image.removeAttribute("src"); image.dataset.payload = ""; qrString.hidden = true;
+      amount.hidden = true; code.textContent = ""; hideQr();
       checkout.hidden = true; reference.hidden = true; reference.textContent = "";
       state.className = "state"; state.textContent = "Waiting for an order…";
     }
@@ -65,8 +74,14 @@
         const response = await fetch(endpoint, { cache: "no-store", credentials: "omit" });
         if (!response.ok) return;
         const data = await response.json();
-        if ((data.status === "paid" || data.status === "closed") && data.order_code === ignoredTerminalCode) { showIdle(); return; }
+        // Once paid, ignore any slower pending poll that resolves afterward.
+        if (terminalCode && data.order_code === terminalCode) return;
         if (data.status === "idle") { showIdle(); return; }
+        if (data.status === "paid") {
+          terminalCode = data.order_code || "paid";
+          hideQr();
+          if (pollTimer) clearInterval(pollTimer);
+        }
         const hasImage = data.status === "pending" && /^(https?:|data:image\/)/.test(data.qr_image_url || "");
         const hasCheckout = data.status === "pending" && !!data.razorpay_order_id && !!data.razorpay_key_id;
         heading.textContent = data.status === "paid" ? "Paid · Receipt ready" : data.status === "closed" ? "Payment closed" : hasCheckout && !hasImage ? "Pay with Razorpay" : "Scan to pay";
@@ -93,7 +108,7 @@
         reference.hidden = !hasCheckout;
         reference.textContent = hasCheckout ? "Order " + (data.order_code || "") + " · " + data.razorpay_order_id : "";
         if ((data.status === "paid" || data.status === "closed") && !clearTimer) {
-          ignoredTerminalCode = data.order_code || "";
+          terminalCode = data.order_code || terminalCode;
           clearTimer = setTimeout(() => { showIdle(); clearTimer = null; }, 3500);
         }
       } catch (_error) { state.textContent = "Waiting for payment updates…"; }
@@ -121,7 +136,7 @@
       event.preventDefault();
       openCheckout();
     });
-    refresh(); setInterval(refresh, 3000);
+    pollTimer = setInterval(refresh, 3000); refresh();
   </script>
 </body>
 </html>

@@ -1,15 +1,17 @@
 import hashlib
 import hmac
 import json
+from pathlib import Path
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
 from app import create_app
 from app.extensions import db
 from app.models.order import Order
 from app.models.payment import Payment, PaymentEvent
 from app.models.user import User
-from app.routes.display import order_display_token
+from app.routes.display import customer_display_url, order_display_token
 from app.services.payment_service import _try_create_upi_qr, handle_webhook, verify_razorpay_payment_for_order
 
 
@@ -137,6 +139,19 @@ class RazorpayWebhookTests(unittest.TestCase):
         unlocked = self.client.get(f"/receipts/{self.order.id}")
         self.assertEqual(unlocked.status_code, 200)
         self.assertIn(b"PB-20261225-74A4", unlocked.data)
+        auto_print = self.client.get(f"/receipts/{self.order.id}?autoprint=1")
+        self.assertEqual(auto_print.status_code, 200)
+        self.assertIn(b"Print Receipt", auto_print.data)
+        self.assertIn(b"phoenix-receipt-auto-print-", auto_print.data)
+        self.assertIn(b"window.print()", auto_print.data)
+
+    def test_pos_paid_transition_is_one_shot_and_keeps_manual_receipt_fallback(self):
+        pending_template = (Path(__file__).parents[1] / "app/templates/payments/pending.html").read_text()
+        self.assertIn("let paidTransitionHandled = false", pending_template)
+        self.assertIn("!paidTransitionHandled", pending_template)
+        self.assertIn('id="open-paid-receipt"', pending_template)
+        self.assertIn('textContent = "Open / Print Receipt"', pending_template)
+        self.assertIn('searchParams.set("autoprint", "1")', pending_template)
 
     def test_scoped_display_hides_qr_after_paid_and_disables_caching(self):
         token = order_display_token(self.order.id)
@@ -205,6 +220,13 @@ class RazorpayWebhookTests(unittest.TestCase):
         self.assertEqual(phone_page.status_code, 200)
         self.assertIn(f"/api/display/qr?token={first_token}".encode(), phone_page.data)
         self.assertIn("no-store", phone_page.headers.get("Cache-Control", ""))
+
+        with self.app.test_request_context():
+            mobile_link = customer_display_url(self.order.id)
+        mobile_token = parse_qs(urlparse(mobile_link).query).get("token", [None])[0]
+        self.assertTrue(mobile_token)
+        linked_state = self.client.get(f"/api/display/qr?token={mobile_token}").get_json()
+        self.assertEqual(linked_state["order_code"], self.order.order_number)
 
     def test_created_dynamic_qr_persists_exact_ids_and_order_reference(self):
         new_order = Order(

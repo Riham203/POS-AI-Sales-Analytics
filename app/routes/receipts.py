@@ -26,7 +26,7 @@ def _order_for_staff(order_id: int) -> Order | None:
     return order
 
 
-def _render(order: Order, kind: str):
+def _render(order: Order, kind: str, *, auto_print: bool = False):
     job = job_for(order, kind) if order.status == Order.STATUS_PAID else None
     cash_received_paise = change_due_paise = None
     upi_paid_paise = 0
@@ -52,6 +52,7 @@ def _render(order: Order, kind: str):
         cash_received_paise=cash_received_paise,
         change_due_paise=change_due_paise,
         upi_paid_paise=upi_paid_paise,
+        auto_print=bool(auto_print and kind == ReceiptPrintJob.KIND_CUSTOMER),
     )
 
 
@@ -93,7 +94,10 @@ def customer(order_id: int):
     locked = _payment_lock_response(order)
     if locked is not None:
         return locked
-    return _render(order, ReceiptPrintJob.KIND_CUSTOMER)
+    return _render(
+        order, ReceiptPrintJob.KIND_CUSTOMER,
+        auto_print=request.args.get("autoprint") == "1",
+    )
 
 
 @bp.route("/receipts/<int:order_id>/kitchen")

@@ -20,6 +20,12 @@ def order_display_token(order_id: int) -> str:
     return URLSafeTimedSerializer(current_app.secret_key, salt=_TOKEN_SALT).dumps({"order_id": int(order_id)})
 
 
+def customer_display_url(order_id: int, token: str | None = None) -> str:
+    """Build the portable, order-scoped customer link shared from POS."""
+    scoped_token = token or order_display_token(order_id)
+    return url_for("display.qr_screen") + "?token=" + scoped_token
+
+
 def _token_order_id(token: str | None) -> int | None:
     if not token:
         return None
@@ -254,12 +260,9 @@ def qr_screen(token: str | None = None):
     scoped_token = token or request.args.get("token")
     response = current_app.make_response(render_template(
         "display/qr.html",
-        api_url=("/api/display/qr" + ("?token=" + scoped_token if scoped_token else "")),
+        api_url=url_for("display.qr_status", token=scoped_token) if scoped_token else url_for("display.qr_status"),
     ))
-    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-    response.headers["Pragma"] = "no-cache"
-    response.headers["Expires"] = "0"
-    return response
+    return _no_store(response)
 
 
 @bp.route("/api/display/qr")
