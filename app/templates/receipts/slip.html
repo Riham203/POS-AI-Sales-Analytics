@@ -35,17 +35,18 @@
   <p class="fine">Thank you.</p>
 </article>
 {% if order.status == "PAID" %}
-  <form method="post" action="{{ url_for('receipts.update_status', order_id=order.id) }}" class="no-print inline-form">
+  <form method="post" action="{{ url_for('receipts.update_status', order_id=order.id) }}" class="no-print inline-form receipt-actions">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <input type="hidden" name="kind" value="{{ kind }}">
     <button type="button" onclick="window.print()">Print 80mm</button>
     <button type="submit" name="action" value="printed">Mark printed</button>
     <button type="submit" name="action" value="reprint">Reprint</button>
     {% if not is_kitchen %}
-      <a href="{{ url_for('receipts.kitchen', order_id=order.id) }}">Kitchen ticket</a>
+      <a class="button-secondary" href="{{ url_for('receipts.kitchen', order_id=order.id) }}">Kitchen ticket</a>
     {% else %}
-      <a href="{{ url_for('receipts.customer', order_id=order.id) }}">Customer slip</a>
+      <a class="button-secondary" href="{{ url_for('receipts.customer', order_id=order.id) }}">Customer slip</a>
     {% endif %}
+    <a class="button-secondary" href="{{ url_for('cashier.pos') }}">Back to POS</a>
   </form>
 {% endif %}
 {% endblock %}
