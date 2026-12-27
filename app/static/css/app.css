@@ -184,6 +184,7 @@ label { display: grid; gap: .4rem; }
 .crispy-row { padding: 1rem; margin: .6rem -.7rem; border: 1px solid rgba(212,175,55,.45); border-radius: .8rem; background: rgba(212,175,55,.055); }
 .stack { display: grid; gap: .85rem; max-width: 36rem; margin: 1rem 0 2rem; }
 .inline-form { display: flex; flex-wrap: wrap; gap: .7rem; align-items: center; }
+.receipt-actions a { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
 .flashes { list-style: none; padding: 0; margin: 0 0 1rem; }
 .flash { padding: .75rem 1rem; background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--gold); border-radius: .55rem; margin: .5rem 0; }
 .login-page { position: relative; isolation: isolate; min-height: 100vh; background-color: #0A0A0C; background-image: radial-gradient(ellipse at 50% 42%, rgba(212,175,55,.13) 0, rgba(212,175,55,.045) 28%, transparent 62%), radial-gradient(ellipse at 50% 100%, rgba(113,79,22,.11), transparent 55%), linear-gradient(135deg, #0A0A0C, #111114 55%, #09090b); background-attachment: fixed; }
