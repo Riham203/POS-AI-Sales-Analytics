@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 
 from flask import Blueprint, current_app, jsonify, render_template, request, url_for
+from flask_login import current_user, login_required
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from sqlalchemy import select
 
@@ -59,13 +60,21 @@ def _idle_payload() -> dict:
     }
 
 
-def _display_state(order_id: int | None) -> dict:
+def _display_state(order_id: int | None, cashier_id: int) -> dict:
     query = select(Payment).join(Order, Payment.order_id == Order.id).where(
         Payment.method == Payment.METHOD_UPI,
+        Order.cashier_id == cashier_id,
     )
     if order_id is not None:
         query = query.where(Order.id == order_id)
-    payments = db.session.scalars(query.order_by(Payment.id.desc()).limit(30)).all()
+    else:
+        # The cashier display only follows that cashier's current UPI/Split QR.
+        query = query.where(
+            Order.status == Order.STATUS_PENDING,
+            Order.payment_method.in_(("UPI", "SPLIT")),
+            Payment.status == Payment.STATUS_PENDING,
+        )
+    payments = db.session.scalars(query.order_by(Order.id.desc(), Payment.id.desc()).limit(30)).all()
     for payment in payments:
         reconcile_order_settlement(payment.order)
         qr = _qr_for_payment(payment)
@@ -244,12 +253,14 @@ def _as_utc(value):
 
 @bp.route("/display/qr")
 @bp.route("/display/qr/<token>")
+@login_required
 def qr_screen(token: str | None = None):
     scoped_token = token or request.args.get("token")
     return render_template("display/qr.html", api_url=("/api/display/qr" + ("?token=" + scoped_token if scoped_token else "")))
 
 
 @bp.route("/api/display/qr")
+@login_required
 def qr_status():
     token = request.args.get("token")
     if token:
@@ -260,6 +271,6 @@ def qr_status():
             return response
     else:
         order_id = None
-    response = jsonify(_display_state(order_id))
+    response = jsonify(_display_state(order_id, current_user.id))
     response.headers["Cache-Control"] = "no-store"
     return response
