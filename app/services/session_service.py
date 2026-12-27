@@ -3,6 +3,7 @@
 import re
 import secrets
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -24,13 +25,19 @@ class SessionError(Exception):
 
 
 def open_session_for(user) -> BusinessSession | None:
+    # Business shifts use the local trading day. Keep older open rows available
+    # for admin reconciliation without letting them block today's shift.
+    local_now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    utc_start = day_start.astimezone(timezone.utc).replace(tzinfo=None)
     return db.session.scalar(
         select(BusinessSession)
         .where(
             BusinessSession.cashier_id == user.id,
             BusinessSession.status == BusinessSession.STATUS_OPEN,
+            BusinessSession.opened_at >= utc_start,
         )
-        .order_by(BusinessSession.id.desc())
+        .order_by(BusinessSession.opened_at.desc(), BusinessSession.id.desc())
     )
 
 
