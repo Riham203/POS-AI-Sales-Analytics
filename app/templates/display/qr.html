@@ -57,7 +57,11 @@
     async function refresh() {
       if (settled) return;
       try {
-        const response = await fetch(endpoint, { cache: "no-store", credentials: "omit" });
+        const response = await fetch(endpoint, { cache: "no-store", credentials: "same-origin" });
+        if (response.status === 401) {
+          window.location.assign("/login");
+          return;
+        }
         if (!response.ok) return;
         const data = await response.json();
         // Ignore responses from earlier polls after settlement has been shown.

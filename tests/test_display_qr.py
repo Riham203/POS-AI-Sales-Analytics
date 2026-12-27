@@ -67,6 +67,14 @@ class DisplayQrTests(unittest.TestCase):
         response = self.client.get("/api/display/qr")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["order_code"], "PB-ONE")
+        self.assertEqual(response.json["status"], "pending")
+        self.assertEqual(response.json["qr_image_url"], "https://example.test/qr.png")
+
+    def test_qr_page_redirects_to_login_when_poll_returns_401(self):
+        response = self.client.get("/display/qr")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'response.status === 401', response.data)
+        self.assertIn(b'window.location.assign("/login")', response.data)
 
     def test_idle_response_is_not_cached(self):
         db.session.query(Order).delete()
