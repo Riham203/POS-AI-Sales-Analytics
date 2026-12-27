@@ -38,6 +38,10 @@ class PaymentError(Exception):
     pass
 
 
+class PaymentConflict(PaymentError):
+    """The order changed before the requested payment action."""
+
+
 class _GatewayCallError(Exception):
     """Razorpay HTTP failure. status and description are safe to log."""
 
@@ -59,6 +63,11 @@ def _mark_paid(order: Order, payment: Payment) -> None:
     if order.payment_method != "SPLIT":
         order.payment_method = payment.method
     ensure_jobs(order)
+
+
+def _locked_order(order: Order) -> Order:
+    return db.session.scalar(select(Order).where(Order.id == order.id).with_for_update()
+                             .execution_options(populate_existing=True))
 
 
 def open_payment(order: Order, method: str) -> Payment:
@@ -126,10 +135,14 @@ def open_split_payment(order: Order, *, cash_paise: int, upi_paise: int) -> tupl
 
 def settle_as_cash(order: Order) -> Order:
     """Record that a still-unpaid order was collected in cash."""
+    order = _locked_order(order)
     if order.status == Order.STATUS_PAID:
         return order
     if order.status not in (Order.STATUS_PENDING,):
         raise PaymentError("This order can no longer be collected.")
+    if any(p.status == Payment.STATUS_PENDING and p.method in (Payment.METHOD_UPI, Payment.METHOD_RAZORPAY)
+           for p in order.payments):
+        raise PaymentError("Cancel the UPI QR before collecting cash.")
     if order.payment_method == "SPLIT":
         cash_collected = sum(
             int(payment.amount_paise or 0)
@@ -179,17 +192,99 @@ def settle_as_cash(order: Order) -> Order:
     return order
 
 
+def cancel_upi_qr(order_id: int) -> Order:
+    """Close the gateway QR and cancel its pending ledger leg in one DB transaction."""
+    order = db.session.scalar(select(Order).where(Order.id == order_id).with_for_update()
+                              .execution_options(populate_existing=True))
+    if order is None:
+        raise PaymentError("Order not found.")
+    if order.status == Order.STATUS_PAID:
+        raise PaymentConflict("Payment already received. Refresh to open the receipt.")
+    if order.status == Order.STATUS_CANCELLED:
+        return order
+    if order.status != Order.STATUS_PENDING:
+        raise PaymentConflict("This order can no longer be cancelled.")
+    payments = db.session.scalars(select(Payment).where(
+        Payment.order_id == order.id, Payment.method.in_((Payment.METHOD_UPI, Payment.METHOD_RAZORPAY))
+    ).with_for_update().execution_options(populate_existing=True)).all()
+    if any(p.status == Payment.STATUS_PAID for p in payments):
+        raise PaymentConflict("UPI payment already received. Refresh to check the receipt.")
+    pending = [p for p in payments if p.status == Payment.STATUS_PENDING]
+    if not pending:
+        raise PaymentConflict("There is no pending UPI payment to cancel.")
+    for payment in pending:
+        qr_id = _qr_id_for_payment(payment)
+        if qr_id:
+            _close_razorpay_qr(qr_id)
+        payment.status = Payment.STATUS_FAILED
+        # Retain the original identifiers for late settlement correlation.
+        for row in db.session.scalars(select(PaymentEvent).where(
+            PaymentEvent.payment_id == payment.id, PaymentEvent.event_type == "upi_qr_created"
+        )):
+            try:
+                metadata = json.loads(row.raw_payload or "{}")
+                if isinstance(metadata, dict):
+                    metadata["active"] = False
+                    row.raw_payload = json.dumps(metadata, separators=(",", ":"))
+            except (TypeError, json.JSONDecodeError):
+                pass
+        db.session.add(PaymentEvent(
+            payment=payment, event_type="upi_qr_cancelled",
+            gateway_event_id=f"local-upi-cancel-{payment.id}",
+            raw_payload=json.dumps({"qr_code_id": qr_id, "order_code": order.order_number}),
+            status="PROCESSED",
+        ))
+    order.status = Order.STATUS_CANCELLED
+    record_audit("upi_qr_cancelled", entity="order", entity_id=order.id, detail=order.order_number)
+    db.session.commit()
+    return order
+
+
+def resume_cancelled_order(order_id: int, method: str) -> Order:
+    """Explicitly collect the remaining balance after a QR cancellation."""
+    order = db.session.scalar(select(Order).where(Order.id == order_id).with_for_update()
+                              .execution_options(populate_existing=True))
+    if order is None or order.status != Order.STATUS_CANCELLED:
+        raise PaymentConflict("This order is no longer cancelled. Refresh its status.")
+    cancelled_attempt = db.session.scalar(select(PaymentEvent.id).join(Payment, PaymentEvent.payment_id == Payment.id)
+        .where(Payment.order_id == order.id, PaymentEvent.event_type == "upi_qr_cancelled").limit(1))
+    if cancelled_attempt is None:
+        raise PaymentConflict("This order was not cancelled through the UPI QR flow.")
+    if method not in (Payment.METHOD_CASH, Payment.METHOD_UPI):
+        raise PaymentError("Choose Cash or UPI.")
+    paid = sum(int(p.amount_paise or 0) for p in order.payments if p.status == Payment.STATUS_PAID)
+    remaining = int(order.total_paise) - paid
+    if remaining <= 0:
+        raise PaymentConflict("No balance remains. Refresh the order.")
+    order.status = Order.STATUS_PENDING
+    payment = Payment(order=order, amount_paise=remaining, method=method, status=Payment.STATUS_PENDING)
+    db.session.add(payment)
+    db.session.flush()
+    if method == Payment.METHOD_CASH:
+        order.payment_method = Payment.METHOD_CASH
+        order.notes = f"cash_received_paise={int(order.total_paise)};change_due_paise=0"
+        _mark_paid(order, payment)
+    else:
+        _try_create_upi_qr(payment, require_qr=True)
+    record_audit("upi_cancel_resume", entity="order", entity_id=order.id, detail=f"{order.order_number} {method}")
+    db.session.commit()
+    return order
+
+
 def verify_checkout(order: Order, *, razorpay_order_id: str, razorpay_payment_id: str, razorpay_signature: str) -> Order:
     """Mark a gateway order paid only after signature and amount checks."""
+    order = _locked_order(order)
     if order.source == Order.SOURCE_OFFLINE:
         raise PaymentError("Offline UPI and Razorpay orders cannot be marked paid.")
     if order.status == Order.STATUS_PAID:
         return order
+    if order.status != Order.STATUS_PENDING:
+        raise PaymentError("This payment request was cancelled. Contact the cashier for review.")
     secret = current_app.config.get("RAZORPAY_KEY_SECRET") or ""
     if not secret:
         raise PaymentError("Razorpay is not configured. This order is still unpaid.")
     payment = _gateway_payment(order)
-    if not payment or payment.razorpay_order_id != razorpay_order_id:
+    if not payment or payment.status != Payment.STATUS_PENDING or payment.razorpay_order_id != razorpay_order_id:
         raise PaymentError("This payment does not belong to the order. It is still unpaid.")
     message = f"{razorpay_order_id}|{razorpay_payment_id}".encode()
     expected = hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
@@ -462,6 +557,8 @@ def reconcile_order_settlement(order: Order) -> bool:
     """Repair stale order state from settled payment ledger rows, idempotently."""
     if order.status == Order.STATUS_PAID:
         return True
+    if order.status != Order.STATUS_PENDING:
+        return False
     paid_paise = 0
     settlement_payment = None
     for payment in order.payments:
@@ -491,6 +588,7 @@ def reconcile_order_settlement(order: Order) -> bool:
 
 def verify_razorpay_payment_for_order(order: Order, razorpay_payment_id: str) -> Order:
     """Staff-requested server-side fetch and linkage check for a captured payment."""
+    order = _locked_order(order)
     payment_id = str(razorpay_payment_id or "").strip()
     if not payment_id.startswith("pay_") or len(payment_id) > 80:
         raise PaymentError("Enter a valid Razorpay payment ID.")
@@ -498,6 +596,8 @@ def verify_razorpay_payment_for_order(order: Order, razorpay_payment_id: str) ->
         raise PaymentError("Offline orders cannot be verified as UPI.")
     if reconcile_order_settlement(order):
         return order
+    if order.status != Order.STATUS_PENDING:
+        raise PaymentError("This payment request was cancelled. Contact the cashier for review.")
     payment = db.session.scalar(
         select(Payment).where(
             Payment.order_id == order.id,
@@ -508,6 +608,8 @@ def verify_razorpay_payment_for_order(order: Order, razorpay_payment_id: str) ->
         raise PaymentError("There is no UPI payment to verify for this order.")
     if payment.status == Payment.STATUS_PAID and payment.razorpay_payment_id == payment_id:
         return order
+    if payment.status != Payment.STATUS_PENDING:
+        raise PaymentError("This UPI payment is no longer pending.")
     remote = _fetch_gateway_payment(payment_id)
     if _exact_paise(remote.get("amount")) != int(payment.amount_paise or 0) or remote.get("currency") != "INR":
         raise PaymentError("The captured payment amount or currency does not match this order.")
@@ -801,18 +903,18 @@ def _match_webhook_payment(payload: dict, event: PaymentEvent) -> Payment | None
             return None
     # Serialize distinct Razorpay callbacks for the same ledger row. The event
     # insert and these locks share the transaction committed by handle_webhook.
-    payment = db.session.scalar(
-        select(Payment).where(Payment.id == payment.id).with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if payment is None:
-        event.status = "IGNORED"
-        return None
     order = db.session.scalar(
         select(Order).where(Order.id == payment.order_id).with_for_update()
         .execution_options(populate_existing=True)
     )
     if order is None:
+        event.status = "IGNORED"
+        return None
+    payment = db.session.scalar(
+        select(Payment).where(Payment.id == payment.id).with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if payment is None:
         event.status = "IGNORED"
         return None
     payment.order = order
@@ -829,6 +931,22 @@ def _match_webhook_payment(payload: dict, event: PaymentEvent) -> Payment | None
             entity_id=order.id,
             detail="Webhook did not mark an offline non-cash order paid.",
         )
+        return None
+    cancelled_attempt = db.session.scalar(select(PaymentEvent.id).where(
+        PaymentEvent.payment_id == payment.id, PaymentEvent.event_type == "upi_qr_cancelled"
+    ).limit(1)) is not None
+    ambiguous_retry = (
+        all(reason == "order_code" for reason, _ in found)
+        and db.session.scalar(select(PaymentEvent.id).join(Payment, PaymentEvent.payment_id == Payment.id)
+            .where(Payment.order_id == order.id, PaymentEvent.event_type == "upi_qr_cancelled").limit(1)) is not None
+    )
+    if order.status == Order.STATUS_CANCELLED or cancelled_attempt or ambiguous_retry:
+        event.status = "IGNORED"
+        if event.event_type in ("payment.captured", "order.paid", "qr_code.credited"):
+            detail = (f"{order.order_number} event={event.gateway_event_id} payment_row={payment.id} "
+                      f"gateway_payment={gateway_payment_id or 'unknown'}; review for refund")
+            record_audit("payment_settlement_review", entity="order", entity_id=order.id, detail=detail)
+            logger.warning("razorpay late or ambiguous settlement %s", detail)
         return None
     if payment.status == Payment.STATUS_PAID and order.status == Order.STATUS_PAID:
         event.status = "PROCESSED"
@@ -1000,6 +1118,47 @@ def _razorpay_post(path: str, payload: dict) -> dict:
     return data
 
 
+def _close_razorpay_qr(qr_id: str) -> None:
+    """Confirm closure with Razorpay before cancelling the local payment."""
+    if not qr_id.startswith("qr_"):
+        raise PaymentError("The stored QR reference is invalid. Contact an administrator.")
+    path = "/v1/payments/qr_codes/" + urllib.parse.quote(qr_id, safe="")
+    try:
+        result = _razorpay_post(path + "/close", {})
+        if result.get("status") == "closed":
+            _check_qr_has_no_payment(result)
+            logger.info("razorpay QR closure qr_id=%s status=closed", qr_id)
+            return
+    except _GatewayCallError as exc:
+        logger.info("razorpay QR closure qr_id=%s http_status=%s", qr_id, exc.status)
+    # A retry may encounter a QR already closed by Razorpay or an earlier attempt.
+    key_id = current_app.config.get("RAZORPAY_KEY_ID") or ""
+    key_secret = current_app.config.get("RAZORPAY_KEY_SECRET") or ""
+    if key_id and key_secret:
+        token = base64.b64encode(f"{key_id}:{key_secret}".encode()).decode()
+        request = urllib.request.Request("https://api.razorpay.com" + path,
+                                         headers={"Authorization": f"Basic {token}"})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                result = json.loads(response.read().decode())
+            if isinstance(result, dict) and result.get("status") == "closed":
+                _check_qr_has_no_payment(result)
+                logger.info("razorpay QR closure qr_id=%s status=already_closed", qr_id)
+                return
+        except (urllib.error.URLError, TimeoutError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+    raise PaymentError("Razorpay could not confirm QR closure. The order remains pending; retry shortly.")
+
+
+def _check_qr_has_no_payment(result: dict) -> None:
+    try:
+        received = int(result.get("payments_count_received") or 0)
+    except (TypeError, ValueError):
+        received = 0
+    if received > 0:
+        raise PaymentConflict("Razorpay reports a payment for this QR. Refresh to check the receipt before cancelling.")
+
+
 def _fallback_razorpay_order(payment: Payment) -> None:
     """Create a pending Razorpay order for the UPI amount when QR creation fails."""
     upi_paise = int(payment.amount_paise)
@@ -1026,7 +1185,7 @@ def _fallback_razorpay_order(payment: Payment) -> None:
     _retire_active_qr_events()
 
 
-def _try_create_upi_qr(payment: Payment) -> None:
+def _try_create_upi_qr(payment: Payment, *, require_qr: bool = False) -> None:
     """Create a fixed, single-use Razorpay UPI QR and store its response in the existing event ledger."""
     if payment.order.source != Order.SOURCE_ONLINE:
         raise PaymentError("UPI QR payments must be created online.")
@@ -1053,12 +1212,16 @@ def _try_create_upi_qr(payment: Payment) -> None:
         })
     except _GatewayCallError as exc:
         _log_gateway_failure("QR create", exc)
+        if require_qr:
+            raise PaymentError("Razorpay could not create a fresh QR. Please retry shortly.") from None
         _fallback_razorpay_order(payment)
         return
     qr_id = str(data.get("id") or "")
     image_url, image_content = _razorpay_qr_images(data)
     if not qr_id or not (image_url or image_content):
         _log_gateway_failure("QR create", _GatewayCallError(200, "missing_qr_image"))
+        if require_qr:
+            raise PaymentError("Razorpay could not create a fresh QR. Please retry shortly.")
         _fallback_razorpay_order(payment)
         return
     _retire_active_qr_events()

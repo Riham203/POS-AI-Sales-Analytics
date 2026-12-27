@@ -11,7 +11,8 @@ from app.models.order import Order
 from app.models.payment import Payment
 from app.models.user import User
 from app.services.payment_service import (
-    PaymentError, handle_cashfree_webhook, handle_webhook, reconcile_order_settlement,
+    PaymentConflict, PaymentError, cancel_upi_qr, resume_cancelled_order,
+    handle_cashfree_webhook, handle_webhook, reconcile_order_settlement,
     settle_as_cash, verify_checkout, verify_razorpay_payment_for_order,
 )
 from app.routes.display import order_display_token
@@ -40,7 +41,7 @@ def pending(order_id: int):
         return redirect(url_for("cashier.pos"))
     if reconcile_order_settlement(order):
         return redirect(url_for("receipts.customer", order_id=order.id))
-    gateway = next((p for p in order.payments if p.razorpay_order_id), None)
+    gateway = next((p for p in reversed(order.payments) if p.razorpay_order_id and p.status == Payment.STATUS_PENDING), None)
     cash_paid_paise = sum(
         int(payment.amount_paise or 0)
         for payment in order.payments
@@ -66,11 +67,55 @@ def pending(order_id: int):
         gateway=gateway,
         cash_paid_paise=cash_paid_paise,
         upi_due_paise=upi_due_paise,
+        remaining_paise=max(int(order.total_paise) - sum(int(p.amount_paise) for p in order.payments if p.status == Payment.STATUS_PAID), 0),
         razorpay_key=current_app_key(),
         has_customer_qr=has_customer_qr,
         display_qr_url=url_for("display.qr_screen", token=order_display_token(order.id)) if has_payment_display else None,
-        display_status_url=url_for("display.qr_status", token=order_display_token(order.id)) if order.source != Order.SOURCE_OFFLINE else None,
+        display_status_url=url_for("display.qr_status", token=order_display_token(order.id)) if order.source != Order.SOURCE_OFFLINE and order.status == Order.STATUS_PENDING else None,
     )
+
+
+@bp.route("/pos/orders/<int:order_id>/cancel-qr", methods=["POST"])
+@role_required(*_STAFF)
+def cancel_qr(order_id: int):
+    order = _visible_order(order_id)
+    if order is None:
+        return jsonify(message="Order not available."), 404
+    try:
+        cancel_upi_qr(order.id)
+    except PaymentConflict as exc:
+        db.session.rollback()
+        order = db.session.get(Order, order_id)
+        if order and order.status == Order.STATUS_PENDING:
+            reconcile_order_settlement(order)
+        return jsonify(message=str(exc), receipt_url=url_for("receipts.customer", order_id=order_id)
+                       if order and order.status == Order.STATUS_PAID else None), 409
+    except PaymentError as exc:
+        db.session.rollback()
+        return jsonify(message=str(exc)), 503
+    target = url_for("payments.pending", order_id=order_id)
+    if wants_json():
+        return jsonify(status="cancelled", redirect_url=target)
+    flash("QR Cancelled", "info")
+    return redirect(target)
+
+
+@bp.route("/pos/orders/<int:order_id>/resume", methods=["POST"])
+@role_required(*_STAFF)
+def resume_order(order_id: int):
+    order = _visible_order(order_id)
+    if order is None:
+        flash("That order is not available.", "warning")
+        return redirect(url_for("cashier.pos"))
+    try:
+        order = resume_cancelled_order(order_id, (request.form.get("method") or "").upper())
+    except PaymentError as exc:
+        db.session.rollback()
+        flash(str(exc), "warning")
+        return redirect(url_for("payments.pending", order_id=order_id))
+    if order.status == Order.STATUS_PAID:
+        return redirect(url_for("receipts.customer", order_id=order_id))
+    return redirect(url_for("payments.pending", order_id=order_id))
 
 
 def current_app_key() -> str:

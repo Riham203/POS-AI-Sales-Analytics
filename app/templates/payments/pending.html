@@ -2,6 +2,17 @@
 {% block title %}Unpaid {{ order.order_number }} · Phoenix Broast{% endblock %}
 {% block content %}
 <section class="panel narrow">
+  {% if order.status == "CANCELLED" %}
+  <p class="eyebrow">QR Cancelled</p>
+  <h1>{{ order.order_number }}</h1>
+  <p>Previous QR is no longer available. Remaining balance {{ format_inr(remaining_paise) }}.</p>
+  {% if cash_paid_paise %}<p>Cash already collected: {{ format_inr(cash_paid_paise) }}.</p>{% endif %}
+  <form method="post" action="{{ url_for('payments.resume_order', order_id=order.id) }}" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button type="submit" name="method" value="UPI" class="button-primary">Retry with a fresh UPI QR</button>
+    <button type="submit" name="method" value="CASH" class="button-secondary" onclick="return confirm('Confirm the remaining balance has been collected in cash?')">Collect remaining balance in cash</button>
+  </form>
+  {% else %}
   <p class="eyebrow">Not paid</p>
   <h1>{{ order.order_number }}</h1>
   <p class="lede">
@@ -45,11 +56,18 @@
     </form>
   {% endif %}
 
-  {% if order.status != "PAID" %}
+  {% if order.status == "PENDING" and order.source == "ONLINE" and order.payment_method in ["UPI", "SPLIT", "RAZORPAY"] %}
+    <form id="cancel-qr-form" method="post" action="{{ url_for('payments.cancel_qr', order_id=order.id) }}" class="stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button type="submit" class="button-secondary">Cancel UPI QR</button>
+      <p id="cancel-qr-message" role="status" aria-live="polite"></p>
+    </form>
+  {% elif order.status == "PENDING" %}
     <form method="post" action="{{ url_for('payments.take_cash', order_id=order.id) }}" class="stack">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <button type="submit">{% if order.payment_method == "SPLIT" %}Collect remaining balance in cash{% else %}Customer paid cash instead{% endif %}</button>
     </form>
+  {% endif %}
   {% endif %}
   <p><a href="{{ url_for('cashier.pos') }}">Back to POS</a></p>
 </section>
@@ -57,6 +75,29 @@
 {% block scripts %}
 <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
 <script>
+  const cancelForm = document.getElementById("cancel-qr-form");
+  if (cancelForm) {
+    cancelForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      const button = cancelForm.querySelector("button");
+      const message = document.getElementById("cancel-qr-message");
+      if (button.disabled || !window.confirm("Cancel this UPI QR? Customer will no longer be able to pay this code.")) return;
+      button.disabled = true;
+      message.textContent = "Cancelling QR…";
+      try {
+        const response = await fetch(cancelForm.action, {
+          method: "POST", body: new FormData(cancelForm), headers: { "X-Requested-With": "fetch" }
+        });
+        const data = await response.json();
+        if (response.ok && data.redirect_url) { window.location.assign(data.redirect_url); return; }
+        if (response.status === 409 && data.receipt_url) { window.location.assign(data.receipt_url); return; }
+        message.textContent = data.message || "Could not cancel the QR. Refresh and try again.";
+      } catch (_error) {
+        message.textContent = "Could not confirm cancellation. Refresh the order before retrying.";
+      }
+      button.disabled = false;
+    });
+  }
   const button = document.getElementById("pay-gateway");
   if (button && window.Razorpay) {
     button.addEventListener("click", function () {
