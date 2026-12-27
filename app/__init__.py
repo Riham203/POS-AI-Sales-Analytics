@@ -68,7 +68,7 @@ def create_app(config_object: str = "config.Config") -> Flask:
 
     @app.route("/favicon.ico")
     def favicon():
-        return "", 204
+        return send_from_directory(app.static_folder, "favicon.ico")
 
     @login_manager.unauthorized_handler
     def _unauthorized():

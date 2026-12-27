@@ -14,3 +14,7 @@ __pycache__/
 .pytest_cache/
 instance/
 *.log
+
+# Exclude static assets from Git
+static/
+app/static/
