@@ -21,6 +21,8 @@
     .state { min-height: 1.6rem; font-weight: 750; }
     .state.paid { color: #4ade80; font-size: 1.35rem; }
     .state.closed { color: #fbbf24; }
+    .display-actions { margin-top: 1.2rem; }
+    .display-actions button { padding: .35rem .65rem; border: 1px solid rgba(212,175,55,.35); border-radius: .5rem; color: #D4AF37; background: transparent; font: inherit; font-size: .8rem; cursor: pointer; }
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -33,6 +35,10 @@
       <div class="qr-crop"><img id="qr-image" alt="UPI payment QR code"></div>
     </div>
     <div class="state" id="state">Waiting for an order…</div>
+    <form class="display-actions" method="post" action="{{ url_for('auth.logout') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button type="submit">Sign out</button>
+    </form>
   </main>
   <script>
     const endpoint = {{ api_url|tojson }};

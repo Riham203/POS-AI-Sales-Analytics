@@ -3,7 +3,7 @@
 {% block content %}
 <div class="login-stage">
 <section class="auth-card" aria-labelledby="login-title">
-  <div class="auth-mark" aria-hidden="true">PB</div>
+  <img class="auth-mark" src="{{ url_for('static', filename='android-chrome-192x192.png') }}" alt="Phoenix Broast emblem" onerror="this.onerror=null;this.src='{{ url_for('static', filename='favicon-emblem-32x32.png') }}'">
   <p class="auth-kicker">Staff</p>
   <h1 id="login-title">Sign in</h1>
   <p class="auth-subtitle">Cashier and admin accounts only.</p>

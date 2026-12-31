@@ -196,7 +196,8 @@ label { display: grid; gap: .4rem; }
 .login-page .flashes { width: min(100%, 420px); margin: 0 0 .8rem; }
 .login-page .flash { background: rgba(20,20,24,.82); border-color: rgba(212,175,55,.34); color: var(--cream); }
 .auth-card { position: relative; isolation: isolate; width: min(100%, 420px); padding: clamp(1.6rem, 6vw, 2.45rem); border: 1px solid rgba(212,175,55,.35); border-radius: 1.5rem; background: rgba(20,20,24,.72); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); box-shadow: 0 28px 90px rgba(0,0,0,.52), inset 0 1px rgba(255,255,255,.035); }
-.auth-mark { display: grid; place-items: center; width: 46px; height: 46px; margin-bottom: 1.4rem; border: 1px solid rgba(212,175,55,.55); border-radius: .9rem; color: var(--gold); font-size: .85rem; font-weight: 900; letter-spacing: .1em; background: linear-gradient(145deg, rgba(212,175,55,.13), rgba(212,175,55,.025)); }
+.auth-mark { display: block; width: 80px; height: 80px; object-fit: contain; margin: 0 auto 1.4rem; }
+.auth-card > .auth-kicker, .auth-card > h1, .auth-card > .auth-subtitle { text-align: center; }
 .auth-kicker { margin: 0 0 .35rem; color: var(--gold); text-transform: uppercase; letter-spacing: .2em; font-size: .72rem; font-weight: 850; }
 .auth-card h1 { margin: 0; color: var(--cream); font-size: clamp(2rem, 7vw, 2.45rem); letter-spacing: -.045em; }
 .auth-subtitle { margin: .55rem 0 1.8rem; color: #c0bdaf; font-size: .94rem; }
