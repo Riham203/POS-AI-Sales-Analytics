@@ -3,7 +3,7 @@
 Nothing in this module marks an offline UPI or Razorpay order as PAID.
 """
 
-from flask import Blueprint, flash, jsonify, redirect, render_template, request, url_for
+from flask import Blueprint, current_app, flash, jsonify, redirect, render_template, request, url_for
 from flask_login import current_user
 
 from app.extensions import csrf, db
@@ -13,7 +13,7 @@ from app.models.user import User
 from app.services.payment_service import (
     PaymentConflict, PaymentError, cancel_upi_qr, resume_cancelled_order,
     handle_cashfree_webhook, handle_webhook, reconcile_order_settlement,
-    settle_as_cash, verify_checkout, verify_razorpay_payment_for_order,
+    initialize_upi_payment, settle_as_cash, verify_checkout, verify_razorpay_payment_for_order,
 )
 from app.routes.display import order_display_token
 from app.utils.decorators import role_required, wants_json
@@ -60,8 +60,9 @@ def pending(order_id: int):
         any(event.event_type == "upi_qr_created" for event in payment.events)
         for payment in pending_upi
     )
+    needs_qr_setup = bool(pending_upi) and not has_customer_qr and not any(p.razorpay_order_id for p in pending_upi)
     has_payment_display = has_customer_qr or any(payment.razorpay_order_id for payment in pending_upi)
-    return render_template(
+    response = current_app.make_response(render_template(
         "payments/pending.html",
         order=order,
         gateway=gateway,
@@ -70,9 +71,36 @@ def pending(order_id: int):
         remaining_paise=max(int(order.total_paise) - sum(int(p.amount_paise) for p in order.payments if p.status == Payment.STATUS_PAID), 0),
         razorpay_key=current_app_key(),
         has_customer_qr=has_customer_qr,
+        needs_qr_setup=needs_qr_setup,
         display_qr_url=url_for("display.qr_screen", token=order_display_token(order.id)) if has_payment_display else None,
         display_status_url=url_for("display.qr_status", token=order_display_token(order.id)) if order.source != Order.SOURCE_OFFLINE and order.status == Order.STATUS_PENDING else None,
-    )
+    ))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@bp.route("/payments/<int:order_id>/initialize-qr", methods=["POST"])
+@role_required(*_STAFF)
+def initialize_qr(order_id: int):
+    order = _visible_order(order_id)
+    if order is None:
+        return jsonify(error="not_found", message="Order not available."), 404
+    try:
+        initialize_upi_payment(order)
+    except PaymentError as exc:
+        db.session.rollback()
+        response = jsonify(error="gateway_unavailable", message=str(exc))
+        response.headers["Cache-Control"] = "no-store"
+        return response, 503
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("UPI QR initialization failed order_id=%s", order.id)
+        response = jsonify(error="gateway_unavailable", message="Razorpay is unavailable. Retry or use the manual sync option.")
+        response.headers["Cache-Control"] = "no-store"
+        return response, 503
+    response = jsonify(status="ready")
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @bp.route("/pos/orders/<int:order_id>/cancel-qr", methods=["POST"])

@@ -9,7 +9,10 @@ from app.extensions import db
 from app.models.order import Order
 from app.models.payment import Payment, PaymentEvent
 from app.models.user import User
-from app.services.payment_service import _try_create_upi_qr, handle_webhook, verify_razorpay_payment_for_order
+from app.services.payment_service import (
+    PaymentError, _GatewayCallError, _mark_paid, _razorpay_post, _try_create_upi_qr,
+    handle_webhook, open_payment, verify_razorpay_payment_for_order,
+)
 
 
 class TestConfig:
@@ -168,6 +171,50 @@ class RazorpayWebhookTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(db.session.query(PaymentEvent).filter_by(gateway_event_id="e" * 128).count(), 0)
         self.assertEqual(self.order.status, Order.STATUS_PENDING)
+
+    def test_opening_upi_payment_does_not_call_razorpay_before_order_commit(self):
+        order = Order(
+            order_number="PB-FAST-UPI", idempotency_key="fast-upi-test-key",
+            cashier_id=self.staff.id, source=Order.SOURCE_ONLINE,
+            status=Order.STATUS_PENDING, payment_method="UPI", total_paise=8000,
+        )
+        db.session.add(order)
+        db.session.flush()
+        with patch("app.services.payment_service.urllib.request.urlopen", side_effect=AssertionError("gateway called")):
+            payment = open_payment(order, Payment.METHOD_UPI)
+        db.session.commit()
+        self.assertEqual(order.status, Order.STATUS_PENDING)
+        self.assertEqual(payment.status, Payment.STATUS_PENDING)
+        self.assertIsNone(payment.razorpay_order_id)
+
+    def test_razorpay_request_uses_eight_second_timeout_and_reports_fast_error(self):
+        with patch("app.services.payment_service.urllib.request.urlopen", side_effect=TimeoutError("slow")) as call:
+            with self.assertRaises(_GatewayCallError):
+                _razorpay_post("/v1/payments/qr_codes", {"payment_amount": 8000})
+        self.assertEqual(call.call_args.kwargs["timeout"], 8)
+
+    def test_qr_setup_returns_json_error_after_order_is_already_pending(self):
+        with self.client.session_transaction() as session:
+            session["_user_id"] = str(self.staff.id)
+            session["_fresh"] = True
+        csrf_enabled = self.app.config["WTF_CSRF_ENABLED"]
+        self.app.config["WTF_CSRF_ENABLED"] = False
+        try:
+            with patch("app.routes.payments.initialize_upi_payment", side_effect=PaymentError("gateway timeout")):
+                response = self.client.post(f"/payments/{self.order.id}/initialize-qr")
+        finally:
+            self.app.config["WTF_CSRF_ENABLED"] = csrf_enabled
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json()["error"], "gateway_unavailable")
+        self.assertEqual(self.order.status, Order.STATUS_PENDING)
+
+    def test_mark_paid_is_idempotent_after_first_transition(self):
+        with patch("app.services.payment_service.ensure_jobs") as ensure_jobs:
+            _mark_paid(self.order, self.payment)
+            _mark_paid(self.order, self.payment)
+        self.assertEqual(self.order.status, Order.STATUS_PAID)
+        self.assertEqual(self.payment.status, Payment.STATUS_PAID)
+        ensure_jobs.assert_called_once_with(self.order)
 
     def test_duplicate_replay_only_settles_once(self):
         response = self._post_signed(self._qr_credited())

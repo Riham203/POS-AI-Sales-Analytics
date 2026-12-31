@@ -18,6 +18,7 @@ import logging
 import urllib.error
 import urllib.parse
 import urllib.request
+import time
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -53,6 +54,8 @@ class _GatewayCallError(Exception):
 
 def _mark_paid(order: Order, payment: Payment) -> None:
     """Single place that sets PAID. Refuses offline non-cash settlements."""
+    if order.status == Order.STATUS_PAID and payment.status == Payment.STATUS_PAID:
+        return
     if order.source == Order.SOURCE_OFFLINE and payment.method != Payment.METHOD_CASH:
         payment.status = Payment.STATUS_PENDING
         order.status = Order.STATUS_PENDING
@@ -90,10 +93,6 @@ def open_payment(order: Order, method: str) -> Payment:
     else:
         # Client-supplied status is ignored. Non-cash stays unpaid.
         order.status = Order.STATUS_PENDING
-        if order.source == Order.SOURCE_ONLINE:
-            db.session.flush()
-            if method == Payment.METHOD_UPI:
-                _try_create_upi_qr(payment)
     return payment
 
 
@@ -125,8 +124,6 @@ def open_split_payment(order: Order, *, cash_paise: int, upi_paise: int) -> tupl
         )
         db.session.add(upi_payment)
         order.status = Order.STATUS_PENDING
-        db.session.flush()
-        _try_create_upi_qr(upi_payment)
     else:
         # Cash covers the full bill (including the zero-total edge case).
         _mark_paid(order, cash_payment)
@@ -265,7 +262,7 @@ def resume_cancelled_order(order_id: int, method: str) -> Order:
         order.notes = f"cash_received_paise={int(order.total_paise)};change_due_paise=0"
         _mark_paid(order, payment)
     else:
-        _try_create_upi_qr(payment, require_qr=True)
+        order.payment_method = Payment.METHOD_UPI
     record_audit("upi_cancel_resume", entity="order", entity_id=order.id, detail=f"{order.order_number} {method}")
     db.session.commit()
     return order
@@ -1101,21 +1098,45 @@ def _razorpay_post(path: str, payload: dict) -> dict:
         headers={"Authorization": f"Basic {token}", "Content-Type": "application/json"},
         method="POST",
     )
+    started = time.monotonic()
+    status = None
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=8) as response:
             status = int(getattr(response, "status", None) or response.getcode() or 200)
             data = json.loads(response.read().decode())
+        logger.info("razorpay request path=%s http_status=%s duration_ms=%s", path, status, int((time.monotonic() - started) * 1000))
     except urllib.error.HTTPError as exc:
+        status = int(exc.code)
         try:
             raw = exc.read()
         except Exception:
             raw = b""
+        logger.info("razorpay request path=%s http_status=%s duration_ms=%s", path, status, int((time.monotonic() - started) * 1000))
         raise _GatewayCallError(int(exc.code), _error_description(raw)) from None
     except (urllib.error.URLError, TimeoutError, UnicodeDecodeError, json.JSONDecodeError):
+        logger.info("razorpay request path=%s http_status=%s duration_ms=%s", path, status, int((time.monotonic() - started) * 1000))
         raise _GatewayCallError(None, "request_failed") from None
     if not isinstance(data, dict):
         raise _GatewayCallError(status, "invalid_response")
     return data
+
+
+def initialize_upi_payment(order: Order) -> None:
+    """Create a gateway QR after the pending order has already been committed."""
+    if order.status != Order.STATUS_PENDING or order.source != Order.SOURCE_ONLINE:
+        raise PaymentError("This order is no longer awaiting an online payment.")
+    payment = db.session.scalar(
+        select(Payment)
+        .where(Payment.order_id == order.id, Payment.method == Payment.METHOD_UPI,
+               Payment.status == Payment.STATUS_PENDING)
+        .order_by(Payment.id.desc())
+        .limit(1)
+        .with_for_update()
+    )
+    if payment is None:
+        raise PaymentError("No pending UPI payment was found for this order.")
+    _try_create_upi_qr(payment)
+    db.session.commit()
 
 
 def _close_razorpay_qr(qr_id: str) -> None:

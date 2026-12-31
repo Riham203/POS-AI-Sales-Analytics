@@ -71,7 +71,7 @@
         );
         if (isPaid) {
           settled = true;
-          clearInterval(pollTimer);
+          clearTimeout(pollTimer);
           if (clearTimer) clearTimeout(clearTimer);
           wrap.hidden = true;
           image.hidden = true;
@@ -112,7 +112,11 @@
         }
       } catch (_error) { if (!settled) state.textContent = "Waiting for payment updates…"; }
     }
-    pollTimer = setInterval(refresh, 2500); refresh();
+    async function poll() {
+      await refresh();
+      if (!settled) pollTimer = setTimeout(poll, 2500);
+    }
+    poll();
   </script>
 </body>
 </html>

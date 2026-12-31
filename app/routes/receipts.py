@@ -2,6 +2,8 @@
 
 from flask import Blueprint, flash, jsonify, redirect, render_template, request, url_for
 from flask_login import current_user
+from sqlalchemy import select
+from sqlalchemy.orm import joinedload
 
 from app.extensions import db
 from app.models.order import Order
@@ -9,7 +11,7 @@ from app.models.payment import Payment
 from app.models.receipt import ReceiptPrintJob
 from app.models.user import User
 from app.services.payment_service import reconcile_order_settlement, upi_payment_progress
-from app.services.receipt_service import job_for, mark_printed, mark_reprint
+from app.services.receipt_service import mark_printed, mark_reprint
 from app.utils.decorators import role_required, wants_json
 
 bp = Blueprint("receipts", __name__)
@@ -18,16 +20,26 @@ _STAFF = (User.ROLE_CASHIER, User.ROLE_ADMIN)
 
 
 def _order_for_staff(order_id: int) -> Order | None:
-    order = db.session.get(Order, order_id)
-    if order is None:
-        return None
-    if current_user.role != User.ROLE_ADMIN and order.cashier_id != current_user.id:
-        return None
-    return order
+    statement = (
+        select(Order)
+        .options(
+            joinedload(Order.items),
+            joinedload(Order.payments).joinedload(Payment.events),
+            joinedload(Order.receipt_jobs),
+            joinedload(Order.session),
+        )
+        .where(Order.id == order_id)
+    )
+    if current_user.role != User.ROLE_ADMIN:
+        statement = statement.where(Order.cashier_id == current_user.id)
+    return db.session.execute(statement).unique().scalar_one_or_none()
 
 
 def _render(order: Order, kind: str):
-    job = job_for(order, kind) if order.status == Order.STATUS_PAID else None
+    job = next(
+        (row for row in reversed(order.receipt_jobs) if row.kind == kind),
+        None,
+    ) if order.status == Order.STATUS_PAID else None
     cash_received_paise = change_due_paise = None
     upi_paid_paise = 0
     if order.payment_method in ("CASH", "SPLIT") and order.notes:

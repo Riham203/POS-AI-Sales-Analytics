@@ -1,9 +1,10 @@
 import json
 import unittest
+from sqlalchemy import event
 
 from app import create_app
 from app.extensions import db
-from app.models.order import Order
+from app.models.order import Order, OrderItem
 from app.models.payment import Payment, PaymentEvent
 from app.models.session import BusinessSession
 from app.models.user import User
@@ -58,6 +59,7 @@ class DisplayQrTests(unittest.TestCase):
                           status=Payment.STATUS_PENDING, razorpay_order_id="rz_order_" + number)
         db.session.add(order)
         db.session.flush()
+        db.session.add(OrderItem(order=order, name="Test meal", price_paise=1200, quantity=1))
         db.session.add(payment)
         db.session.flush()
         db.session.add(PaymentEvent(payment=payment, event_type="upi_qr_created",
@@ -112,6 +114,31 @@ class DisplayQrTests(unittest.TestCase):
         response = self.client.get("/api/display/qr?token=" + token)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["status"], "idle")
+
+    def test_paid_receipt_loads_order_items_and_payments_in_one_order_query(self):
+        db.session.refresh(self.order)
+        self.order.status = Order.STATUS_PAID
+        self.order.payment_method = Payment.METHOD_UPI
+        payment = self.order.payments[0]
+        payment.status = Payment.STATUS_PAID
+        db.session.commit()
+        statements = []
+
+        def collect(_conn, _cursor, statement, _parameters, _context, _executemany):
+            if statement.lstrip().upper().startswith("SELECT"):
+                statements.append(statement.lower())
+
+        event.listen(db.engine, "before_cursor_execute", collect)
+        try:
+            response = self.client.get(f"/receipts/{self.order.id}")
+        finally:
+            event.remove(db.engine, "before_cursor_execute", collect)
+        order_selects = [sql for sql in statements if "from orders" in sql and "join order_items" in sql]
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Test meal", response.data)
+        self.assertEqual(len(order_selects), 1)
+        self.assertIn("join order_items", order_selects[0])
+        self.assertIn("join payments", order_selects[0])
 
 
 if __name__ == "__main__":

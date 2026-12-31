@@ -19,6 +19,7 @@ floats.
 
 import os
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 
@@ -41,7 +42,7 @@ def _build_database_uri() -> str:
     # a backwards-compatible alias for existing local configurations.
     uri = (os.environ.get("DATABASE_URL") or os.environ.get("DATABASE_URI") or "").strip()
     if uri:
-        return uri
+        return _use_neon_pooler(uri)
 
     host = os.environ.get("NEON_HOST", "").strip()
     user = os.environ.get("NEON_USER", "").strip()
@@ -52,13 +53,28 @@ def _build_database_uri() -> str:
         auth = f"{user}:{password}"
         if "@" in host:
             host = host.split("@", 1)[1]
-        return (
+        return _use_neon_pooler(
             f"postgresql+psycopg://{auth}@{host}/{database}"
             f"?sslmode=require"
         )
 
     # Local development fallback (file-based, no remote DB required).
     return "sqlite:///" + str(INSTANCE_DIR / "phoenix_broast.db")
+
+
+def _use_neon_pooler(uri: str) -> str:
+    """Prefer Neon’s pooled hostname while preserving other connection URLs."""
+    parts = urlsplit(uri)
+    hostname = parts.hostname or ""
+    if not hostname.endswith(".neon.tech"):
+        return uri
+    labels = hostname.split(".")
+    if not labels[0].startswith("ep-") or labels[0].endswith("-pooler"):
+        return uri
+    labels[0] += "-pooler"
+    host_port = ".".join(labels) + (f":{parts.port}" if parts.port else "")
+    userinfo = parts.netloc.rsplit("@", 1)[0] + "@" if "@" in parts.netloc else ""
+    return urlunsplit((parts.scheme, userinfo + host_port, parts.path, parts.query, parts.fragment))
 
 
 class Config:
@@ -74,9 +90,12 @@ class Config:
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     # Guard long-running analytics queries against runaway scans.
     SQLALCHEMY_ENGINE_OPTIONS = {
-        # Postgres-specific; ignored by SQLite so local runs still work.
-        "connect_args": {} if SQLALCHEMY_DATABASE_URI.startswith("sqlite")
-        else {},
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+        **({} if SQLALCHEMY_DATABASE_URI.startswith("sqlite") else {
+            "pool_size": int(os.environ.get("DB_POOL_SIZE", "5")),
+            "max_overflow": int(os.environ.get("DB_MAX_OVERFLOW", "5")),
+        }),
     }
 
     # --- security / forms ---
