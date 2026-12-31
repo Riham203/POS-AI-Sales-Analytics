@@ -12,6 +12,7 @@ from app.extensions import db
 from app.models.order import Order
 from app.models.payment import Payment, PaymentEvent
 from app.services.payment_service import reconcile_order_settlement
+from app.services.session_service import open_session_for
 
 bp = Blueprint("display", __name__)
 _TOKEN_SALT = "phoenix-customer-qr-v1"
@@ -60,10 +61,11 @@ def _idle_payload() -> dict:
     }
 
 
-def _display_state(order_id: int | None, cashier_id: int) -> dict:
+def _display_state(order_id: int | None, cashier_id: int, session_id: int) -> dict:
     query = select(Payment).join(Order, Payment.order_id == Order.id).where(
         Payment.method == Payment.METHOD_UPI,
         Order.cashier_id == cashier_id,
+        Order.session_id == session_id,
     )
     if order_id is not None:
         query = query.where(Order.id == order_id)
@@ -256,12 +258,21 @@ def _as_utc(value):
 @login_required
 def qr_screen(token: str | None = None):
     scoped_token = token or request.args.get("token")
-    return render_template("display/qr.html", api_url=("/api/display/qr" + ("?token=" + scoped_token if scoped_token else "")))
+    response = current_app.make_response(render_template(
+        "display/qr.html", api_url=("/api/display/qr" + ("?token=" + scoped_token if scoped_token else ""))
+    ))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @bp.route("/api/display/qr")
 @login_required
 def qr_status():
+    session = open_session_for(current_user)
+    if session is None:
+        response = jsonify(_idle_payload())
+        response.headers["Cache-Control"] = "no-store"
+        return response
     token = request.args.get("token")
     if token:
         order_id = _token_order_id(token)
@@ -271,6 +282,6 @@ def qr_status():
             return response
     else:
         order_id = None
-    response = jsonify(_display_state(order_id, current_user.id))
+    response = jsonify(_display_state(order_id, current_user.id, session.id))
     response.headers["Cache-Control"] = "no-store"
     return response

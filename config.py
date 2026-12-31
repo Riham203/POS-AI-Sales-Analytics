@@ -105,3 +105,9 @@ class Config:
     # Maximum rows an AI query may return (row-limit guard).
     AI_MAX_ROWS = 100
     AI_STATEMENT_TIMEOUT_MS = 8000
+
+
+if Config.SECRET_KEY == "dev-insecure-change-me" and (
+    os.environ.get("FLASK_ENV", "").strip().lower() == "production" or not Config.TESTING
+):
+    raise RuntimeError("Set a strong SECRET_KEY before starting the application outside testing.")

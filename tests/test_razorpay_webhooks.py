@@ -163,6 +163,12 @@ class RazorpayWebhookTests(unittest.TestCase):
         self.assertIsNone(alias.location)
         self.assertEqual(alias.get_json()["status"], "rejected")
 
+    def test_oversized_gateway_event_id_is_rejected_without_truncated_storage(self):
+        response = self._post_signed(self._qr_credited("e" * 129))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(db.session.query(PaymentEvent).filter_by(gateway_event_id="e" * 128).count(), 0)
+        self.assertEqual(self.order.status, Order.STATUS_PENDING)
+
     def test_duplicate_replay_only_settles_once(self):
         response = self._post_signed(self._qr_credited())
         replay = self._post_signed(self._qr_credited())

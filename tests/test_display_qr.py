@@ -5,7 +5,9 @@ from app import create_app
 from app.extensions import db
 from app.models.order import Order
 from app.models.payment import Payment, PaymentEvent
+from app.models.session import BusinessSession
 from app.models.user import User
+from app.routes.display import order_display_token
 
 
 class DisplayConfig:
@@ -27,8 +29,11 @@ class DisplayQrTests(unittest.TestCase):
         self.other = User(username="cashier_two", email="two@example.test", password_hash="x", role=User.ROLE_CASHIER)
         db.session.add_all((self.cashier, self.other))
         db.session.flush()
-        self.order = self._order(self.cashier, "PB-ONE")
-        self._order(self.other, "PB-TWO")
+        self.active_session = self._session(self.cashier, "S-ONE")
+        self.other_session = self._session(self.other, "S-TWO")
+        db.session.flush()
+        self.order = self._order(self.cashier, "PB-ONE", self.active_session)
+        self._order(self.other, "PB-TWO", self.other_session)
         db.session.commit()
         with self.client.session_transaction() as session:
             session["_user_id"] = str(self.cashier.id)
@@ -39,8 +44,14 @@ class DisplayQrTests(unittest.TestCase):
         db.drop_all()
         self.ctx.pop()
 
-    def _order(self, cashier, number):
+    def _session(self, cashier, number, status=BusinessSession.STATUS_OPEN):
+        session = BusinessSession(session_number=number, cashier_id=cashier.id, status=status)
+        db.session.add(session)
+        return session
+
+    def _order(self, cashier, number, session):
         order = Order(order_number=number, idempotency_key=number, cashier_id=cashier.id,
+                      session=session,
                       source=Order.SOURCE_ONLINE, status=Order.STATUS_PENDING,
                       payment_method="UPI", total_paise=1200)
         payment = Payment(order=order, amount_paise=1200, method=Payment.METHOD_UPI,
@@ -64,7 +75,7 @@ class DisplayQrTests(unittest.TestCase):
         self.assertEqual(poll.status_code, 401)
 
     def test_global_poll_returns_only_current_cashiers_pending_qr(self):
-        response = self.client.get("/api/display/qr")
+        response = self.client.get("/api/display/qr?session_id=999999")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["order_code"], "PB-ONE")
         self.assertEqual(response.json["status"], "pending")
@@ -73,6 +84,7 @@ class DisplayQrTests(unittest.TestCase):
     def test_qr_page_redirects_to_login_when_poll_returns_401(self):
         response = self.client.get("/display/qr")
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
         self.assertIn(b'response.status === 401', response.data)
         self.assertIn(b'window.location.assign("/login")', response.data)
 
@@ -82,6 +94,24 @@ class DisplayQrTests(unittest.TestCase):
         response = self.client.get("/api/display/qr")
         self.assertEqual(response.json["status"], "idle")
         self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+    def test_no_open_session_returns_idle_even_with_signed_order_token(self):
+        old_token = order_display_token(self.order.id)
+        self.active_session.status = BusinessSession.STATUS_CLOSED
+        db.session.commit()
+        response = self.client.get("/api/display/qr?session_id=" + str(self.active_session.id) + "&token=" + old_token)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["status"], "idle")
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+    def test_signed_token_cannot_select_order_from_previous_session(self):
+        token = order_display_token(self.order.id)
+        self.active_session.status = BusinessSession.STATUS_CLOSED
+        self._session(self.cashier, "S-THREE")
+        db.session.commit()
+        response = self.client.get("/api/display/qr?token=" + token)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["status"], "idle")
 
 
 if __name__ == "__main__":

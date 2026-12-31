@@ -329,9 +329,9 @@ def handle_webhook(raw: bytes, signature_header: str | None) -> tuple[str, int]:
         "razorpay webhook event_type=%s signature_valid=true extracted_ids=%s",
         event_kind, extracted_json,
     )
-    if not event_id:
+    if not event_id or len(event_id) > 128:
         logger.warning(
-            "razorpay webhook event_type=%s signature_valid=true extracted_ids=%s matched_order_number=none final_status=missing_event_id",
+            "razorpay webhook event_type=%s signature_valid=true extracted_ids=%s matched_order_number=none final_status=invalid_event_id",
             event_kind, extracted_json,
         )
         return "rejected", 400
