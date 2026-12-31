@@ -14,10 +14,8 @@
     .amount { margin: 1rem 0; color: #D4AF37; font-size: clamp(2rem, 10vw, 3rem); font-weight: 850; font-variant-numeric: tabular-nums; }
     .code { min-height: 1.5rem; color: #c7c2b4; font-size: .9rem; }
     .qr-wrap { width: 100%; margin: 1.25rem auto; padding: .85rem; background: #fff; border-radius: .5rem; }
-    .qr-crop { position: relative; width: 100%; aspect-ratio: 1; overflow: hidden; background: #fff; }
-    .qr-crop img { display: block; width: 100%; height: 100%; object-fit: contain; }
-    /* Portrait gateway flyers place the QR above their footer. */
-    .qr-crop img.flyer { position: absolute; width: 125%; height: auto; max-width: none; left: 50%; top: 50%; transform: translate(-50%, -43%); }
+    .qr-crop { width: 100%; background: #fff; }
+    .qr-crop img { display: block; width: 100%; height: auto; }
     .state { min-height: 1.6rem; font-weight: 750; }
     .state.paid { color: #4ade80; font-size: 1.35rem; }
     .state.closed { color: #fbbf24; }
@@ -51,9 +49,6 @@
     let clearTimer = null;
     let settled = false;
     let pollTimer = null;
-    image.addEventListener("load", () => {
-      image.classList.toggle("flyer", image.naturalHeight > image.naturalWidth * 1.15);
-    });
     function money(paise) { return "₹" + (Math.max(0, Number(paise) || 0) / 100).toFixed(2); }
     function showIdle() {
       amount.hidden = true; code.textContent = ""; wrap.hidden = true; image.removeAttribute("src"); image.dataset.payload = "";
