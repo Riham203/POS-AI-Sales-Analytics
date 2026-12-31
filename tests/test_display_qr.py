@@ -90,6 +90,23 @@ class DisplayQrTests(unittest.TestCase):
         self.assertIn(b'response.status === 401', response.data)
         self.assertIn(b'window.location.assign("/login")', response.data)
 
+    def test_global_and_scoped_pages_use_clean_square_qr(self):
+        token = order_display_token(self.order.id)
+        for path in ("/display/qr", "/display/qr/" + token):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                self.assertIn(b"PHOENIX BROAST", response.data)
+                self.assertIn(b'class="qr-crop"', response.data)
+                self.assertIn(b"aspect-ratio: 1", response.data)
+                self.assertIn(b"overflow: hidden", response.data)
+                self.assertIn(b"Pending UPI payment", response.data)
+                self.assertIn(b"settled = true", response.data)
+                self.assertIn(b'cache: "no-store"', response.data)
+                self.assertNotIn(b"Powered by Razorpay", response.data)
+                self.assertNotIn(b"Pay with Razorpay", response.data)
+
     def test_idle_response_is_not_cached(self):
         db.session.query(Order).delete()
         db.session.commit()
