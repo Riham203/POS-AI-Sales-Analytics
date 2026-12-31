@@ -9,7 +9,7 @@
   <link rel="apple-touch-icon" sizes="180x180" href="{{ url_for('static', filename='apple-touch-icon.png') }}?v=3">
   <meta name="csrf-token" content="{{ csrf_token() }}">
   <title>{% block title %}Phoenix Broast{% endblock %}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='4') }}">
 </head>
 <body class="{% if request.endpoint == 'auth.login' %}login-page{% endif %}">
   <a class="skip" href="#content">Skip to content</a>
